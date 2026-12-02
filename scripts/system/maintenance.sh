@@ -2,7 +2,7 @@
 
 # ============================================================
 # Ubuntu Toolkit - Safe Maintenance
-# Version: 0.1.0
+# Version: 0.2.0
 #
 # Ubuntu 24.04 LTS
 #
@@ -16,13 +16,14 @@
 #   - No ejecutar apt autoremove
 #   - No ejecutar apt clean automáticamente
 #   - No actualizar paquetes sin confirmación
-#   - Respaldar configuraciones antes de modificarlas
+#   - No modificar sysctl (eso lo hace optimize.sh, con rollback)
+#   - No dejar archivos de root en tu carpeta personal
 #   - Permitir dry-run
 #   - Registrar todas las operaciones
 #
 # Uso:
 #   sudo ./maintenance.sh
-#   sudo ./maintenance.sh --dry-run
+#   ./maintenance.sh --dry-run
 #   sudo ./maintenance.sh --help
 # ============================================================
 
@@ -33,7 +34,8 @@ set -Eeuo pipefail
 
 
 SCRIPT_NAME="$(basename "$0")"
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.2.0"
+TOOLKIT_BIN="$(realpath -m -- "$(dirname -- "${BASH_SOURCE[0]}")/../../bin/ubuntu-toolkit")"
 
 USER_NAME="${SUDO_USER:-${USER:-root}}"
 
@@ -44,14 +46,12 @@ fi
 
 TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
 
-BACKUP_DIR="$USER_HOME/ubuntu-toolkit-backup-$TIMESTAMP"
-LOG_FILE="$USER_HOME/ubuntu-toolkit-maintenance-$TIMESTAMP.log"
-
-SYSCTL_FILE="/etc/sysctl.d/99-ubuntu-toolkit.conf"
+# Los logs van a una carpeta del usuario, no sueltos en ~.
+LOG_DIR="$USER_HOME/.local/state/ubuntu-toolkit/logs"
+LOG_FILE="$LOG_DIR/maintenance-$TIMESTAMP.log"
 
 DRY_RUN=false
 APT_SAFE=false
-BACKUP_CREATED=false
 
 
 # Colores
@@ -113,7 +113,17 @@ confirm() {
 
     read -rp "$prompt [y/N]: " answer
 
-    [[ "$answer" =~ ^[Yy]$ ]]
+    [[ "$answer" =~ ^[YySs]$ ]]
+}
+
+# Ejecuta un comando como el usuario real (no como root).
+as_user() {
+    if [[ "$EUID" -eq 0 && "$USER_NAME" != "root" ]]; then
+        runuser -u "$USER_NAME" -- \
+            env HOME="$USER_HOME" USER="$USER_NAME" LOGNAME="$USER_NAME" "$@"
+    else
+        "$@"
+    fi
 }
 
 run_cmd() {
@@ -159,7 +169,7 @@ Versión: $SCRIPT_VERSION
 Uso:
 
     sudo ./$SCRIPT_NAME
-    sudo ./$SCRIPT_NAME --dry-run
+    ./$SCRIPT_NAME --dry-run
     sudo ./$SCRIPT_NAME --help
 
 Opciones:
@@ -182,6 +192,14 @@ El script NO:
     - elimina contenedores Docker
     - elimina imágenes Docker
     - elimina volúmenes Docker
+    - modifica sysctl (usa optimize.sh para eso)
+
+Siguientes pasos recomendados:
+
+    $TOOLKIT_BIN optimize
+        ZRAM, servicios y arranque
+    $TOOLKIT_BIN space-cleanup
+        Liberar espacio en disco
 
 EOF
 }
@@ -214,7 +232,8 @@ done
 # Comprobación de root
 
 
-if [[ "$EUID" -ne 0 ]]; then
+# El modo dry-run no modifica nada y no necesita sudo.
+if [[ "$EUID" -ne 0 && "$DRY_RUN" == false ]]; then
     error "Este script requiere privilegios de administrador."
     echo
     echo "Ejecuta:"
@@ -223,7 +242,7 @@ if [[ "$EUID" -ne 0 ]]; then
     echo
     echo "O:"
     echo
-    echo "    sudo $SCRIPT_NAME --dry-run"
+    echo "    $SCRIPT_NAME --dry-run"
     exit 1
 fi
 
@@ -260,12 +279,15 @@ fi
 
 
 if [[ "$DRY_RUN" == false ]]; then
-    mkdir -p "$BACKUP_DIR"
-    touch "$LOG_FILE"
 
-    chown "$USER_NAME":"$(id -gn "$USER_NAME")" "$LOG_FILE"
+    # Se crean como el usuario para no dejar carpetas de root en ~.
+    if as_user mkdir -p -- "$LOG_DIR" && as_user touch -- "$LOG_FILE"; then
+        exec > >(tee -a "$LOG_FILE") 2>&1
+    else
+        warning "No se pudo crear el log en $LOG_DIR."
+        LOG_FILE="(sin log)"
+    fi
 
-    exec > >(tee -a "$LOG_FILE") 2>&1
 else
     LOG_FILE="(dry-run: no se creó log)"
 fi
@@ -274,7 +296,7 @@ fi
 # Encabezado
 
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo "             UBUNTU TOOLKIT"
@@ -295,10 +317,6 @@ if [[ "$DRY_RUN" == true ]]; then
 fi
 
 if [[ "$DRY_RUN" == false ]]; then
-    echo
-    echo "Backup:"
-    echo "$BACKUP_DIR"
-
     echo
     echo "Log:"
     echo "$LOG_FILE"
@@ -480,6 +498,16 @@ if [[ "$APT_SAFE" == true ]]; then
 
             success "Actualización completada."
 
+            if command_exists snap &&
+               confirm "¿Actualizar también las aplicaciones Snap?"; then
+                snap refresh || warning "snap refresh devolvió un aviso."
+            fi
+
+            if command_exists flatpak &&
+               confirm "¿Actualizar también las aplicaciones Flatpak?"; then
+                flatpak update -y || warning "flatpak update devolvió un aviso."
+            fi
+
         else
 
             info "Actualización omitida por el usuario."
@@ -554,6 +582,12 @@ if command_exists zramctl; then
     echo "Estado actual de ZRAM:"
     zramctl || true
 
+    if ! swapon --noheadings --show=NAME 2>/dev/null | grep '^/dev/zram' >/dev/null; then
+        echo
+        warning "ZRAM no está activo como swap."
+        echo "Actívalo con: $TOOLKIT_BIN optimize"
+    fi
+
 else
 
     warning "zramctl no está instalado."
@@ -568,81 +602,26 @@ echo "Memoria:"
 free -h
 
 
-# 7. Sysctl opcional
+# 7. Parámetros de memoria (solo lectura)
 
 
 separator
-echo "[7/10] AJUSTES CONSERVADORES DE MEMORIA"
+echo "[7/10] PARÁMETROS DE MEMORIA"
 separator
 
 echo
-echo "Este paso modifica:"
+echo "Valores actuales:"
 echo
-echo "  $SYSCTL_FILE"
+
+for key in vm.swappiness vm.vfs_cache_pressure vm.dirty_background_ratio vm.dirty_ratio; do
+    printf "  %-28s %s\n" "$key" "$(sysctl -n "$key" 2>/dev/null || echo '?')"
+done
+
 echo
-echo "Ajustes:"
+echo "Este script ya no modifica sysctl."
+echo "Los ajustes de memoria (con ZRAM y opción de revertir) se aplican con:"
 echo
-echo "  vm.swappiness=10"
-echo "  vm.vfs_cache_pressure=50"
-echo
-echo "La configuración será respaldada antes de modificarla."
-
-if [[ "$DRY_RUN" == true ]]; then
-
-    echo
-    echo "[DRY-RUN] Se realizaría:"
-    echo "  Backup de $SYSCTL_FILE"
-    echo "  Crear $SYSCTL_FILE"
-    echo "  Aplicar sysctl --system"
-
-else
-
-    if confirm "¿Deseas aplicar estos ajustes conservadores?"; then
-
-        # Backup
-        if [[ -f "$SYSCTL_FILE" ]]; then
-
-            cp -a "$SYSCTL_FILE" "$BACKUP_DIR/"
-            success "Configuración anterior respaldada."
-
-        else
-
-            echo "No existía una configuración previa."
-            echo "Se registrará esta información en el backup."
-
-            cat > "$BACKUP_DIR/sysctl-original-state.txt" <<EOF
-El archivo $SYSCTL_FILE no existía antes de ejecutar maintenance.sh.
-
-Fecha:
-$(date)
-EOF
-
-        fi
-
-        cat > "$SYSCTL_FILE" <<'EOF'
-# Ubuntu Toolkit
-# Safe Maintenance
-#
-# Ajustes conservadores de memoria.
-#
-# Este archivo puede eliminarse para volver
-# al comportamiento predeterminado del sistema.
-
-vm.swappiness=10
-vm.vfs_cache_pressure=50
-EOF
-
-        sysctl --system
-
-        success "Ajustes de memoria aplicados."
-
-    else
-
-        info "Ajustes de memoria omitidos."
-
-    fi
-
-fi
+echo "    $TOOLKIT_BIN optimize"
 
 
 # 8. SSD / TRIM
@@ -652,8 +631,9 @@ separator
 echo "[8/10] SSD / TRIM"
 separator
 
+# grep sin -q: con pipefail, -q corta la tubería y da falsos negativos.
 if systemctl list-unit-files 2>/dev/null |
-    grep -q '^fstrim.timer'; then
+    grep '^fstrim.timer' >/dev/null; then
 
     echo
     info "fstrim.timer está disponible."
@@ -815,6 +795,14 @@ else
     echo "No encontrado."
 fi
 
+echo
+echo "Shell:"
+for rc in .zshrc .bashrc; do
+    if [[ -f "$USER_HOME/$rc" ]]; then
+        success "Preservado: ~/$rc"
+    fi
+done
+
 
 # Resumen final
 
@@ -842,12 +830,15 @@ echo "  - eliminación de contenedores Docker"
 echo "  - eliminación de imágenes Docker"
 echo "  - eliminación de volúmenes Docker"
 echo "  - modificación de /etc/fstab"
+echo "  - modificación de sysctl"
+
+echo
+echo "Siguientes pasos recomendados:"
+echo
+echo "  $TOOLKIT_BIN optimize"
+echo "  $TOOLKIT_BIN space-cleanup"
 
 if [[ "$DRY_RUN" == false ]]; then
-
-    echo
-    echo "Backup:"
-    echo "$BACKUP_DIR"
 
     echo
     echo "Log:"

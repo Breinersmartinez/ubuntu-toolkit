@@ -2,31 +2,40 @@
 
 # ============================================================
 # Ubuntu Toolkit - Configuration Backup
-# Version: 0.1.0
+# Version: 0.2.0
 #
 # Ubuntu 24.04 LTS
 #
+# Respalda tu CONFIGURACIÓN para poder
+# restaurarla si algo sale mal, por ejemplo antes de optimizar
+# el sistema.
+#
 # Filosofía:
 #   - Backup selectivo
-#   - No copiar secretos por defecto
+#   - No copiar claves SSH o GPG, contraseñas ni cookies de navegador
+#     (los archivos copiados pueden contener tokens que tú pusiste)
 #   - No copiar perfiles completos de aplicaciones
-#   - No copiar claves privadas SSH
-#   - No copiar credenciales Docker
 #   - No sobrescribir backups existentes
 #   - Permitir dry-run
-#   - Generar manifiesto
-#   - Generar checksum SHA-256
-#   - Backup reproducible y fácil de restaurar
+#   - Generar manifiesto, checksum SHA-256 e instrucciones
+#   - El backup pertenece a tu usuario (no a root)
+#
+# Importante:
+#   Esto NO sustituye un backup de tus archivos (Documentos,
+#   proyectos, fotos). Para eso usa Déjà Dup o rsync a un
+#   disco externo.
 #
 # Uso:
 #
-#   sudo ./backup-config.sh
-#   sudo ./backup-config.sh --dry-run
-#   sudo ./backup-config.sh --output /ruta/backup
-#   sudo ./backup-config.sh --include-ssh
-#   sudo ./backup-config.sh --include-brave
-#   sudo ./backup-config.sh --include-vscode
-#   sudo ./backup-config.sh --help
+#   ./backup-config.sh                 (no requiere sudo)
+#   ./backup-config.sh --dry-run
+#   ./backup-config.sh --all
+#   ./backup-config.sh --output /ruta/backup
+#   ./backup-config.sh --include-ssh
+#   ./backup-config.sh --include-vscode
+#   ./backup-config.sh --include-brave
+#   ./backup-config.sh --include-chrome
+#   ./backup-config.sh --help
 #
 # ============================================================
 
@@ -37,30 +46,39 @@ set -Eeuo pipefail
 # ------------------------------------------------------------
 
 SCRIPT_NAME="$(basename "$0")"
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.2.0"
 
-USER_NAME="${SUDO_USER:-${USER:-root}}"
+USER_NAME="${SUDO_USER:-$(id -un)}"
+USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6 || true)"
 
-if ! USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"; then
-    echo "ERROR: no se pudo determinar el HOME del usuario."
+if [[ -z "$USER_HOME" ]]; then
+    echo "ERROR: no se pudo determinar el HOME del usuario." >&2
     exit 1
 fi
+
+USER_GROUP="$(id -gn "$USER_NAME")"
 
 TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
 
 DEFAULT_BACKUP_ROOT="$USER_HOME/ubuntu-toolkit-backups"
-DEFAULT_BACKUP_DIR="$DEFAULT_BACKUP_ROOT/backup-$TIMESTAMP"
-
-BACKUP_DIR="$DEFAULT_BACKUP_DIR"
+BACKUP_DIR="$DEFAULT_BACKUP_ROOT/backup-$TIMESTAMP"
 
 DRY_RUN=false
 
 INCLUDE_SSH=false
-INCLUDE_BRAVE=false
 INCLUDE_VSCODE=false
+INCLUDE_BRAVE=false
+INCLUDE_CHROME=false
 
 MANIFEST_FILE=""
 CHECKSUM_FILE=""
+
+# Códigos de salida: 0 = completo, 10 = cancelado, 11 = incompleto.
+EXIT_CANCELLED=10
+EXIT_INCOMPLETE=11
+
+# Elementos que existen pero no se pudieron respaldar.
+FAILURES=()
 
 # ------------------------------------------------------------
 # Colores
@@ -107,16 +125,134 @@ separator() {
     echo "============================================================"
 }
 
+section() {
+    separator
+    echo -e "${BLUE}$1${RESET}"
+    separator
+}
+
 command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-run_cmd() {
-    if [[ "$DRY_RUN" == true ]]; then
-        echo "[DRY-RUN] $*"
+confirm() {
+    local prompt="$1"
+    local answer
+
+    read -rp "$prompt [y/N]: " answer
+
+    [[ "$answer" =~ ^[YySs]$ ]]
+}
+
+# Ejecuta un comando como el usuario real (aunque el script se
+# haya lanzado con sudo), para leer su configuración correcta.
+as_user() {
+    if [[ "$EUID" -eq 0 && "$USER_NAME" != "root" ]]; then
+        runuser -u "$USER_NAME" -- \
+            env HOME="$USER_HOME" USER="$USER_NAME" LOGNAME="$USER_NAME" \
+                XDG_RUNTIME_DIR="/run/user/$(id -u "$USER_NAME")" "$@"
     else
         "$@"
     fi
+}
+
+short_path() {
+    echo "${1/#$USER_HOME/\~}"
+}
+
+manifest() {
+    echo "$1" >> "$MANIFEST_FILE"
+}
+
+# Copia un archivo o una carpeta conservando permisos y fechas.
+#   backup_path ORIGEN RUTA_RELATIVA_EN_EL_BACKUP
+backup_path() {
+    local source="$1"
+    local relative_path="$2"
+    local destination="$BACKUP_DIR/$relative_path"
+
+    if [[ ! -e "$source" ]]; then
+        echo "  - No existe: $(short_path "$source")"
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] $(short_path "$source") -> $relative_path"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$destination")"
+
+    if cp -a -- "$source" "$destination"; then
+        success "Respaldado: $relative_path"
+        manifest "$source -> $relative_path"
+    else
+        warning "Copia incompleta: $(short_path "$source")"
+        FAILURES+=("$(short_path "$source")")
+    fi
+}
+
+# Guarda la salida de un comando en el backup.
+#   backup_command [--required] RUTA_RELATIVA comando args...
+#
+# --required: si falla, el backup se considera incompleto.
+backup_command() {
+    local required=false
+
+    if [[ "$1" == "--required" ]]; then
+        required=true
+        shift
+    fi
+
+    local relative_path="$1"
+    shift
+
+    local destination="$BACKUP_DIR/$relative_path"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] $* > $relative_path"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$destination")"
+
+    if "$@" > "$destination" 2>/dev/null && [[ -s "$destination" ]]; then
+        success "Generado: $relative_path"
+        manifest "$* -> $relative_path"
+    else
+        rm -f -- "$destination"
+
+        if [[ "$required" == true ]]; then
+            warning "No se pudo generar: $relative_path"
+            FAILURES+=("$relative_path")
+        else
+            echo "  - No disponible: $relative_path"
+        fi
+    fi
+}
+
+# Copia Local State y los marcadores de cada perfil de un
+# navegador basado en Chromium. Nunca copia cookies, contraseñas,
+# historial ni sesiones.
+backup_chromium_bookmarks() {
+    local browser_name="$1"
+    local base_dir="$2"
+    local relative_base="$3"
+
+    if [[ ! -d "$base_dir" ]]; then
+        echo "  - $browser_name no encontrado."
+        return 0
+    fi
+
+    backup_path "$base_dir/Local State" "$relative_base/Local State"
+
+    local bookmarks
+    local profile_name
+
+    while IFS= read -r -d '' bookmarks; do
+        profile_name="$(basename "$(dirname "$bookmarks")")"
+        backup_path "$bookmarks" "$relative_base/$profile_name/Bookmarks"
+    done < <(find "$base_dir" -mindepth 2 -maxdepth 2 -type f -name Bookmarks -print0 2>/dev/null)
 }
 
 # ------------------------------------------------------------
@@ -132,66 +268,44 @@ Versión: $SCRIPT_VERSION
 
 Uso:
 
-    sudo ./$SCRIPT_NAME
-    sudo ./$SCRIPT_NAME --dry-run
+    ./$SCRIPT_NAME
+    ./$SCRIPT_NAME --dry-run
+    ./$SCRIPT_NAME --all
+
+No necesita sudo. Si se ejecuta con sudo, el backup se guarda
+igualmente en tu carpeta personal y pertenece a tu usuario.
 
 Opciones:
 
-    --dry-run
-        Mostrar qué se respaldaría sin crear archivos.
-
-    --output PATH
-        Especificar directorio de backup.
-
-    --include-ssh
-        Respaldar ~/.ssh/config.
-
-        IMPORTANTE:
-        No se respaldan claves privadas ni públicas.
-
-    --include-brave
-        Respaldar preferencias básicas de Brave.
-
-        IMPORTANTE:
-        No se respaldan perfiles completos,
-        cookies, sesiones ni credenciales.
-
-    --include-vscode
-        Respaldar configuración de VS Code.
-
-    --help
-        Mostrar esta ayuda.
+    --dry-run           Mostrar qué se respaldaría sin crear archivos.
+    --output PATH       Directorio del backup.
+    --all               Incluir todo lo opcional (las cuatro siguientes).
+    --include-ssh       Respaldar ~/.ssh/config (NUNCA las claves).
+    --include-vscode    Ajustes, atajos, snippets y lista de extensiones.
+    --include-brave     Marcadores de cada perfil de Brave.
+    --include-chrome    Marcadores de cada perfil de Google Chrome.
+    --help              Mostrar esta ayuda.
 
 Por defecto se respaldan:
 
-    ~/.bashrc
-    ~/.profile
-    ~/.bash_aliases
-    ~/.gitconfig
-    ~/.gitignore_global
-    ~/.config/user-dirs.dirs
-    ~/.config/user-dirs.locale
-    ~/.config/gtk-3.0
-    ~/.config/gtk-4.0
-    ~/.config/dconf
-    configuración básica de terminal
-    listas de paquetes APT
-    repositorios APT
-    lista de paquetes Snap
+    Shell:       ~/.bashrc ~/.profile ~/.bash_aliases ~/.zshrc ~/.zshenv
+                 ~/.zprofile ~/.p10k.zsh ~/.oh-my-zsh/custom
+    Git:         ~/.gitconfig ~/.gitignore_global ~/.config/git
+    Escritorio:  ajustes de GNOME (dconf, también como texto),
+                 GTK, carpetas de usuario, autoarranque, monitores
+    Terminal:    tilix, terminator
+    Sistema:     listas de paquetes APT/Snap/Flatpak, repositorios,
+                 servicios habilitados, sysctl, GRUB, crontab
 
-NO se respaldan:
+NO se respaldan nunca:
 
-    ~/.ssh/id_*
-    ~/.gnupg
-    ~/.password-store
-    ~/.docker/config.json
-    ~/.config/BraveSoftware/Brave-Browser/Default/Cookies
-    ~/.config/BraveSoftware/Brave-Browser/Default/Login Data
-    perfiles completos de Brave
-    credenciales
-    tokens
-    claves privadas
-    archivos .env
+    claves SSH, GPG, contraseñas, cookies, sesiones e historial de
+    navegadores, ~/.docker/config.json, archivos .env
+
+Los archivos copiados pueden contener tokens que tú hayas escrito en
+ellos: guarda el backup como privado.
+
+Código de salida: 0 completo, 10 cancelado, 11 incompleto.
 
 EOF
 }
@@ -209,8 +323,21 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
 
+        --all)
+            INCLUDE_SSH=true
+            INCLUDE_VSCODE=true
+            INCLUDE_BRAVE=true
+            INCLUDE_CHROME=true
+            shift
+            ;;
+
         --include-ssh)
             INCLUDE_SSH=true
+            shift
+            ;;
+
+        --include-vscode)
+            INCLUDE_VSCODE=true
             shift
             ;;
 
@@ -219,8 +346,8 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
 
-        --include-vscode)
-            INCLUDE_VSCODE=true
+        --include-chrome)
+            INCLUDE_CHROME=true
             shift
             ;;
 
@@ -231,7 +358,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
 
-            BACKUP_DIR="$2"
+            BACKUP_DIR="$(realpath -m -- "$2")"
             shift 2
             ;;
 
@@ -242,7 +369,6 @@ while [[ $# -gt 0 ]]; do
 
         *)
             error "Argumento desconocido: $1"
-            echo
             show_help
             exit 1
             ;;
@@ -252,76 +378,73 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ------------------------------------------------------------
-# Comprobación de root
-# ------------------------------------------------------------
-
-if [[ "$EUID" -ne 0 ]]; then
-
-    error "Este script requiere privilegios de administrador."
-
-    echo
-    echo "Ejecuta:"
-    echo
-    echo "    sudo $SCRIPT_NAME"
-    echo
-
-    exit 1
-
-fi
-
-# ------------------------------------------------------------
-# Validación Ubuntu
-# ------------------------------------------------------------
-
-if command_exists lsb_release; then
-
-    DISTRO_ID="$(lsb_release -si)"
-    DISTRO_VERSION="$(lsb_release -sr)"
-    DISTRO_DESCRIPTION="$(lsb_release -sd)"
-
-else
-
-    warning "No se encontró lsb_release."
-
-    DISTRO_ID="Unknown"
-    DISTRO_VERSION="Unknown"
-    DISTRO_DESCRIPTION="Unknown"
-
-fi
-
-if [[ "$DISTRO_ID" != "Ubuntu" ]]; then
-
-    warning "Este script fue diseñado para Ubuntu."
-    warning "Sistema detectado: $DISTRO_DESCRIPTION"
-
-    if [[ "$DRY_RUN" == false ]]; then
-
-        read -rp "¿Deseas continuar? [y/N]: " answer
-
-        if [[ ! "$answer" =~ ^[Yy]$ ]]; then
-            exit 0
-        fi
-
-    fi
-
-fi
-
-# ------------------------------------------------------------
 # Preparar backup
 # ------------------------------------------------------------
 
 if [[ "$DRY_RUN" == false ]]; then
 
     if [[ -e "$BACKUP_DIR" ]]; then
-
         error "El directorio de backup ya existe:"
         error "$BACKUP_DIR"
-
         echo
         echo "No se sobrescribirá."
-
         exit 1
+    fi
 
+    # La carpeta raíz de backups debe pertenecer al usuario.
+    if [[ "$BACKUP_DIR" == "$DEFAULT_BACKUP_ROOT"/* ]]; then
+        as_user mkdir -p -- "$DEFAULT_BACKUP_ROOT"
+    fi
+
+fi
+
+# ------------------------------------------------------------
+# Encabezado
+# ------------------------------------------------------------
+
+if [[ -t 1 ]]; then
+    clear 2>/dev/null || true
+fi
+
+separator
+echo "             UBUNTU TOOLKIT"
+echo "             CONFIG BACKUP $SCRIPT_VERSION"
+separator
+
+echo
+echo "Sistema:  $(lsb_release -sd 2>/dev/null || echo 'desconocido')"
+echo "Usuario:  $USER_NAME"
+echo "Home:     $USER_HOME"
+echo "Destino:  $BACKUP_DIR"
+echo "Fecha:    $(date)"
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo
+    warning "MODO DRY-RUN: no se crearán archivos."
+fi
+
+section "SEGURIDAD"
+
+cat <<'EOF'
+
+Este backup NO incluye:
+
+  - claves privadas SSH ni GPG (~/.ssh/id_*, ~/.gnupg)
+  - contraseñas, cookies, sesiones ni historial de navegadores
+  - credenciales de Docker ni archivos .env de tus proyectos
+  - tus documentos y proyectos (haz un backup aparte de ellos)
+
+El contenido de los archivos copiados no se revisa: si guardaste un
+token en ~/.zshrc o en los ajustes de VS Code, estará en el backup.
+EOF
+
+if [[ "$DRY_RUN" == false ]]; then
+
+    echo
+
+    if ! confirm "¿Crear el backup?"; then
+        info "Backup cancelado. No se guardó nada."
+        exit "$EXIT_CANCELLED"
     fi
 
     mkdir -p "$BACKUP_DIR"
@@ -330,192 +453,18 @@ if [[ "$DRY_RUN" == false ]]; then
     MANIFEST_FILE="$BACKUP_DIR/MANIFEST.txt"
     CHECKSUM_FILE="$BACKUP_DIR/SHA256SUMS"
 
-    touch "$MANIFEST_FILE"
-    chmod 600 "$MANIFEST_FILE"
-
-fi
-
-# ------------------------------------------------------------
-# Funciones de backup
-# ------------------------------------------------------------
-
-backup_file() {
-
-    local source="$1"
-    local relative_path="$2"
-
-    if [[ ! -e "$source" ]]; then
-
-        warning "No encontrado: $source"
-        return 0
-
-    fi
-
-    local destination="$BACKUP_DIR/$relative_path"
-
-    if [[ "$DRY_RUN" == true ]]; then
-
-        echo "[DRY-RUN] Backup:"
-        echo "           $source"
-        echo "        -> $destination"
-
-        return 0
-
-    fi
-
-    mkdir -p "$(dirname "$destination")"
-
-    cp -a "$source" "$destination"
-
-    success "Respaldado: $relative_path"
-
-    echo "$source -> $destination" >> "$MANIFEST_FILE"
-}
-
-backup_directory_selective() {
-
-    local source="$1"
-    local relative_path="$2"
-
-    if [[ ! -d "$source" ]]; then
-
-        warning "Directorio no encontrado: $source"
-        return 0
-
-    fi
-
-    local destination="$BACKUP_DIR/$relative_path"
-
-    if [[ "$DRY_RUN" == true ]]; then
-
-        echo "[DRY-RUN] Backup selectivo:"
-        echo "           $source"
-        echo "        -> $destination"
-
-        return 0
-
-    fi
-
-    mkdir -p "$destination"
-
-    cp -a "$source" "$destination"
-
-    success "Respaldado: $relative_path"
-
-    echo "$source -> $destination" >> "$MANIFEST_FILE"
-}
-
-# ------------------------------------------------------------
-# Encabezado
-# ------------------------------------------------------------
-
-clear
-
-separator
-echo "             UBUNTU TOOLKIT"
-echo "             CONFIG BACKUP"
-separator
-
-echo
-echo "Versión:"
-echo "$SCRIPT_VERSION"
-
-echo
-echo "Sistema:"
-echo "$DISTRO_DESCRIPTION"
-
-echo
-echo "Usuario:"
-echo "$USER_NAME"
-
-echo
-echo "Home:"
-echo "$USER_HOME"
-
-echo
-echo "Destino:"
-echo "$BACKUP_DIR"
-
-echo
-echo "Fecha:"
-echo "$(date)"
-
-if [[ "$DRY_RUN" == true ]]; then
-
-    echo
-    warning "MODO DRY-RUN"
-    warning "No se crearán archivos."
-
-fi
-
-# ------------------------------------------------------------
-# Advertencia de seguridad
-# ------------------------------------------------------------
-
-separator
-echo "SEGURIDAD"
-separator
-
-echo
-echo "Este backup NO incluirá automáticamente:"
-echo
-echo "  - claves privadas SSH"
-echo "  - claves GPG"
-echo "  - credenciales Docker"
-echo "  - cookies"
-echo "  - sesiones de navegador"
-echo "  - contraseñas guardadas"
-echo "  - tokens"
-echo "  - archivos .env"
-echo "  - perfiles completos de navegadores"
-
-echo
-echo "El objetivo es respaldar CONFIGURACIÓN,"
-echo "no secretos personales."
-
-if [[ "$DRY_RUN" == false ]]; then
-
-    echo
-
-    if ! confirm "¿Deseas continuar con el backup?"; then
-        info "Backup cancelado."
-        exit 0
-    fi
-
-fi
-
-# ------------------------------------------------------------
-# Crear manifest inicial
-# ------------------------------------------------------------
-
-if [[ "$DRY_RUN" == false ]]; then
-
     cat > "$MANIFEST_FILE" <<EOF
 Ubuntu Toolkit - Configuration Backup
 
-Version:
-$SCRIPT_VERSION
-
-Date:
-$(date)
-
-User:
-$USER_NAME
-
-Home:
-$USER_HOME
-
-System:
-$DISTRO_DESCRIPTION
-
-Kernel:
-$(uname -r)
-
-Backup:
-$BACKUP_DIR
+Version: $SCRIPT_VERSION
+Date:    $(date)
+User:    $USER_NAME
+Home:    $USER_HOME
+System:  $(lsb_release -sd 2>/dev/null || echo unknown)
+Kernel:  $(uname -r)
 
 ------------------------------------------------------------
-Files and directories:
+Files and directories (origen -> ruta en el backup):
 ------------------------------------------------------------
 
 EOF
@@ -526,123 +475,82 @@ fi
 # 1. Shell
 # ------------------------------------------------------------
 
-separator
-echo "[1/9] CONFIGURACIÓN DE SHELL"
-separator
+section "[1/9] CONFIGURACIÓN DE SHELL"
 
-backup_file \
-    "$USER_HOME/.bashrc" \
-    "home/.bashrc"
+for file in .bashrc .profile .bash_aliases .bash_profile .inputrc \
+            .zshrc .zshenv .zprofile .zlogin .p10k.zsh; do
+    [[ -e "$USER_HOME/$file" ]] && backup_path "$USER_HOME/$file" "home/$file"
+done
 
-backup_file \
-    "$USER_HOME/.profile" \
-    "home/.profile"
-
-backup_file \
-    "$USER_HOME/.bash_aliases" \
-    "home/.bash_aliases"
+backup_path "$USER_HOME/.oh-my-zsh/custom" "home/.oh-my-zsh/custom"
 
 # ------------------------------------------------------------
 # 2. Git
 # ------------------------------------------------------------
 
-separator
-echo "[2/9] CONFIGURACIÓN DE GIT"
-separator
+section "[2/9] CONFIGURACIÓN DE GIT"
 
-backup_file \
-    "$USER_HOME/.gitconfig" \
-    "home/.gitconfig"
+backup_path "$USER_HOME/.gitconfig" "home/.gitconfig"
+backup_path "$USER_HOME/.gitignore_global" "home/.gitignore_global"
 
-backup_file \
-    "$USER_HOME/.gitignore_global" \
-    "home/.gitignore_global"
+if [[ -d "$USER_HOME/.config/git" ]]; then
+    backup_path "$USER_HOME/.config/git" "config/git"
+fi
 
 # ------------------------------------------------------------
-# 3. GNOME / Desktop
+# 3. Escritorio
 # ------------------------------------------------------------
 
-separator
-echo "[3/9] CONFIGURACIÓN DEL ESCRITORIO"
-separator
+section "[3/9] CONFIGURACIÓN DEL ESCRITORIO"
 
-backup_file \
-    "$USER_HOME/.config/user-dirs.dirs" \
-    "config/user-dirs.dirs"
+backup_path "$USER_HOME/.config/user-dirs.dirs" "config/user-dirs.dirs"
+backup_path "$USER_HOME/.config/user-dirs.locale" "config/user-dirs.locale"
+backup_path "$USER_HOME/.config/mimeapps.list" "config/mimeapps.list"
+backup_path "$USER_HOME/.config/monitors.xml" "config/monitors.xml"
+backup_path "$USER_HOME/.config/gtk-3.0" "config/gtk-3.0"
+backup_path "$USER_HOME/.config/gtk-4.0" "config/gtk-4.0"
+backup_path "$USER_HOME/.config/autostart" "config/autostart"
+backup_path "$USER_HOME/.config/dconf" "config/dconf"
 
-backup_file \
-    "$USER_HOME/.config/user-dirs.locale" \
-    "config/user-dirs.locale"
+# Copia en texto, fácil de restaurar con: dconf load / < dconf-dump.ini
+if command_exists dconf; then
+    backup_command --required "config/dconf-dump.ini" as_user dconf dump /
+fi
 
-backup_directory_selective \
-    "$USER_HOME/.config/gtk-3.0" \
-    "config/gtk-3.0"
-
-backup_directory_selective \
-    "$USER_HOME/.config/gtk-4.0" \
-    "config/gtk-4.0"
-
-backup_directory_selective \
-    "$USER_HOME/.config/dconf" \
-    "config/dconf"
+if command_exists gnome-extensions; then
+    backup_command "config/gnome-extensions.txt" as_user gnome-extensions list --enabled
+fi
 
 # ------------------------------------------------------------
 # 4. Terminal
 # ------------------------------------------------------------
 
-separator
-echo "[4/9] CONFIGURACIÓN DE TERMINAL"
-separator
+section "[4/9] CONFIGURACIÓN DE TERMINAL"
 
-backup_directory_selective \
-    "$USER_HOME/.config/tilix" \
-    "config/tilix"
+echo "  GNOME Terminal se guarda dentro de dconf (paso anterior)."
 
-backup_directory_selective \
-    "$USER_HOME/.config/terminator" \
-    "config/terminator"
+for dir in tilix terminator kitty alacritty; do
+    [[ -d "$USER_HOME/.config/$dir" ]] && backup_path "$USER_HOME/.config/$dir" "config/$dir"
+done
 
 # ------------------------------------------------------------
 # 5. SSH
 # ------------------------------------------------------------
 
-separator
-echo "[5/9] SSH"
-separator
+section "[5/9] SSH"
 
 if [[ "$INCLUDE_SSH" == true ]]; then
-
-    if [[ -f "$USER_HOME/.ssh/config" ]]; then
-
-        backup_file \
-            "$USER_HOME/.ssh/config" \
-            "ssh/config"
-
-    else
-
-        warning "No existe ~/.ssh/config"
-
-    fi
-
-    echo
-    warning "Solo se respalda ~/.ssh/config."
-    warning "No se respaldan claves SSH."
-
+    backup_path "$USER_HOME/.ssh/config" "ssh/config"
+    warning "Solo se respalda ~/.ssh/config. Las claves SSH nunca se copian."
 else
-
-    info "SSH omitido."
-    echo
-    echo "Usa --include-ssh para respaldar ~/.ssh/config."
-
+    info "SSH omitido. Usa --include-ssh para respaldar ~/.ssh/config."
 fi
 
 # ------------------------------------------------------------
 # 6. VS Code
 # ------------------------------------------------------------
 
-separator
-echo "[6/9] VISUAL STUDIO CODE"
-separator
+section "[6/9] VISUAL STUDIO CODE"
 
 if [[ "$INCLUDE_VSCODE" == true ]]; then
 
@@ -650,249 +558,154 @@ if [[ "$INCLUDE_VSCODE" == true ]]; then
 
     if [[ -d "$VSCODE_CONFIG" ]]; then
 
-        mkdir -p "$BACKUP_DIR/config/Code/User"
+        # Solo configuración. Se excluyen History, workspaceStorage,
+        # globalStorage y logs.
+        for item in settings.json keybindings.json tasks.json snippets profiles; do
+            [[ -e "$VSCODE_CONFIG/$item" ]] &&
+                backup_path "$VSCODE_CONFIG/$item" "config/Code/User/$item"
+        done
 
-        if [[ "$DRY_RUN" == true ]]; then
-
-            echo "[DRY-RUN] Backup selectivo de VS Code:"
-            echo "$VSCODE_CONFIG"
-
-        else
-
-            # Solo configuración.
-            #
-            # Se excluyen:
-            #   - History
-            #   - workspaceStorage
-            #   - globalStorage
-            #   - logs
-
-            if [[ -f "$VSCODE_CONFIG/settings.json" ]]; then
-                cp -a \
-                    "$VSCODE_CONFIG/settings.json" \
-                    "$BACKUP_DIR/config/Code/User/"
-            fi
-
-            if [[ -f "$VSCODE_CONFIG/keybindings.json" ]]; then
-                cp -a \
-                    "$VSCODE_CONFIG/keybindings.json" \
-                    "$BACKUP_DIR/config/Code/User/"
-            fi
-
-            if [[ -f "$VSCODE_CONFIG/tasks.json" ]]; then
-                cp -a \
-                    "$VSCODE_CONFIG/tasks.json" \
-                    "$BACKUP_DIR/config/Code/User/"
-            fi
-
-            if [[ -f "$VSCODE_CONFIG/snippets" ]]; then
-                cp -a \
-                    "$VSCODE_CONFIG/snippets" \
-                    "$BACKUP_DIR/config/Code/User/"
-            fi
-
-            success "Configuración básica de VS Code respaldada."
-
-            echo \
-                "$VSCODE_CONFIG -> $BACKUP_DIR/config/Code/User" \
-                >> "$MANIFEST_FILE"
-
+        if command_exists code; then
+            backup_command --required "config/Code/extensions.txt" \
+                as_user timeout 60 code --list-extensions
         fi
 
     else
-
-        warning "VS Code no encontrado."
-
+        echo "  - VS Code no encontrado."
     fi
 
 else
-
-    info "VS Code omitido."
-    echo
-    echo "Usa --include-vscode para incluir configuración."
-
+    info "VS Code omitido. Usa --include-vscode para incluirlo."
 fi
 
 # ------------------------------------------------------------
-# 7. Brave
+# 7. Navegadores
 # ------------------------------------------------------------
 
-separator
-echo "[7/9] BRAVE"
-separator
+section "[7/9] NAVEGADORES (MARCADORES)"
 
 if [[ "$INCLUDE_BRAVE" == true ]]; then
+    backup_chromium_bookmarks "Brave" \
+        "$USER_HOME/.config/BraveSoftware/Brave-Browser" \
+        "browsers/brave"
+else
+    info "Brave omitido. Usa --include-brave para respaldar sus marcadores."
+fi
 
-    BRAVE_DIR="$USER_HOME/.config/BraveSoftware/Brave-Browser"
+if [[ "$INCLUDE_CHROME" == true ]]; then
+    backup_chromium_bookmarks "Google Chrome" \
+        "$USER_HOME/.config/google-chrome" \
+        "browsers/chrome"
+else
+    info "Chrome omitido. Usa --include-chrome para respaldar sus marcadores."
+fi
 
-    if [[ -d "$BRAVE_DIR" ]]; then
+echo
+echo "  Nunca se copian cookies, contraseñas, historial ni sesiones."
 
-        if [[ "$DRY_RUN" == true ]]; then
+# ------------------------------------------------------------
+# 8. Paquetes
+# ------------------------------------------------------------
 
-            echo "[DRY-RUN] Backup selectivo de Brave:"
-            echo "$BRAVE_DIR"
+section "[8/9] PAQUETES Y REPOSITORIOS"
 
-        else
+backup_command --required "packages/apt-installed.txt" \
+    dpkg-query -W -f='${binary:Package}\t${Version}\n'
 
-            mkdir -p "$BACKUP_DIR/config/BraveSoftware"
+backup_command --required "packages/apt-manual.txt" apt-mark showmanual
 
-            # Solo archivos de preferencias.
-            #
-            # NO se copian:
-            #   Cookies
-            #   Login Data
-            #   History
-            #   Web Data
-            #   Sessions
-            #   Current Session
-            #   Current Tabs
-            #   Bookmarks
-            #
-            # Los perfiles completos NO se respaldan.
+if command_exists snap; then
+    backup_command "packages/snap.txt" snap list
+fi
 
-            if [[ -f "$BRAVE_DIR/Local State" ]]; then
+if command_exists flatpak; then
+    backup_command "packages/flatpak.txt" flatpak list --app --columns=application,origin
+fi
 
-                cp -a \
-                    "$BRAVE_DIR/Local State" \
-                    "$BACKUP_DIR/config/BraveSoftware/"
+[[ -f /etc/apt/sources.list ]] && backup_path /etc/apt/sources.list "system/apt/sources.list"
+backup_path /etc/apt/sources.list.d "system/apt/sources.list.d"
 
-            fi
+# ------------------------------------------------------------
+# 9. Sistema
+# ------------------------------------------------------------
 
-            success "Configuración básica de Brave respaldada."
+section "[9/9] CONFIGURACIÓN DEL SISTEMA"
 
-            echo \
-                "$BRAVE_DIR -> configuración selectiva" \
-                >> "$MANIFEST_FILE"
+backup_command "system/systemd-enabled-services.txt" \
+    systemctl list-unit-files --state=enabled --no-pager
 
-        fi
+backup_command "system/uname.txt" uname -a
 
+[[ -f /etc/sysctl.conf ]] && backup_path /etc/sysctl.conf "system/sysctl.conf"
+backup_path /etc/sysctl.d "system/sysctl.d"
+backup_path /etc/default/grub "system/default-grub"
+
+backup_command "system/crontab-$USER_NAME.txt" as_user crontab -l
+
+# ------------------------------------------------------------
+# Instrucciones de restauración
+# ------------------------------------------------------------
+
+if [[ "$DRY_RUN" == false ]]; then
+
+    cat > "$BACKUP_DIR/RESTORE.txt" <<'EOF'
+Ubuntu Toolkit - Cómo restaurar este backup
+===========================================
+
+Restaura solo lo que necesites. Revisa cada archivo antes.
+
+Archivos de tu carpeta personal (home/):
+    cp -a home/.zshrc ~/
+    cp -a home/.gitconfig ~/
+
+Ajustes de GNOME (fondo, atajos, terminal, extensiones...):
+    dconf load / < config/dconf-dump.ini
+
+Extensiones de VS Code:
+    xargs -n 1 code --install-extension < config/Code/extensions.txt
+
+Ajustes de VS Code:
+    cp -a config/Code/User/. ~/.config/Code/User/
+
+Marcadores de Brave o Chrome (con el navegador cerrado):
+    cp browsers/brave/Default/Bookmarks ~/.config/BraveSoftware/Brave-Browser/Default/
+
+Paquetes instalados manualmente (revisa la lista antes):
+    sudo apt install $(cat packages/apt-manual.txt)
+
+Configuración del sistema (system/): son copias de referencia.
+Para deshacer las optimizaciones del toolkit usa:
+    sudo bash /var/lib/ubuntu-toolkit/optimize/optimize.sh --restore
+EOF
+
+    manifest "RESTORE.txt (instrucciones)"
+
+fi
+
+# ------------------------------------------------------------
+# Permisos y propietario
+# ------------------------------------------------------------
+
+if [[ "$DRY_RUN" == false ]]; then
+
+    section "PERMISOS"
+
+    if [[ "$EUID" -eq 0 && "$USER_NAME" != "root" ]] &&
+       ! chown -R "$USER_NAME":"$USER_GROUP" "$BACKUP_DIR"; then
+        warning "No se pudo hacer a $USER_NAME propietario del backup."
+        FAILURES+=("propietario del backup")
+    fi
+
+    if chmod -R u+rwX,go-rwx "$BACKUP_DIR"; then
+        success "Permisos aplicados: solo el propietario puede leerlo."
     else
-
-        warning "Brave no encontrado."
-
+        warning "No se pudieron restringir los permisos del backup."
+        FAILURES+=("permisos del backup")
     fi
 
-else
-
-    info "Brave omitido."
-    echo
-    echo "Usa --include-brave para incluir configuración básica."
-
-fi
-
-# ------------------------------------------------------------
-# 8. Paquetes y sistema
-# ------------------------------------------------------------
-
-separator
-echo "[8/9] INFORMACIÓN DEL SISTEMA"
-separator
-
-if [[ "$DRY_RUN" == true ]]; then
-
-    echo "[DRY-RUN] Se generarían:"
-    echo "  - lista de paquetes APT"
-    echo "  - lista de paquetes Snap"
-    echo "  - repositorios APT"
-    echo "  - información del kernel"
-
-else
-
-    # Paquetes instalados
-    dpkg-query \
-        -W \
-        -f='${binary:Package}\t${Version}\n' \
-        > "$BACKUP_DIR/apt-installed-packages.txt"
-
-    success "Lista de paquetes APT creada."
-
-    # Paquetes Snap
-    if command_exists snap; then
-
-        snap list \
-            > "$BACKUP_DIR/snap-packages.txt" 2>/dev/null || true
-
-        success "Lista de paquetes Snap creada."
-
-    fi
-
-    # Repositorios APT
-    mkdir -p "$BACKUP_DIR/apt"
-
-    if [[ -d /etc/apt/sources.list.d ]]; then
-
-        cp -a \
-            /etc/apt/sources.list.d \
-            "$BACKUP_DIR/apt/"
-
-    fi
-
-    if [[ -f /etc/apt/sources.list ]]; then
-
-        cp -a \
-            /etc/apt/sources.list \
-            "$BACKUP_DIR/apt/"
-
-    fi
-
-    success "Repositorios APT respaldados."
-
-    # Kernel
-    uname -a > "$BACKUP_DIR/system-info.txt"
-
-    success "Información del sistema guardada."
-
-fi
-
-# ------------------------------------------------------------
-# 9. Servicios habilitados
-# ------------------------------------------------------------
-
-separator
-echo "[9/9] SERVICIOS DEL SISTEMA"
-separator
-
-if [[ "$DRY_RUN" == true ]]; then
-
-    echo "[DRY-RUN] Se generaría:"
-    echo "  systemd-enabled-services.txt"
-
-else
-
-    systemctl list-unit-files \
-        --state=enabled \
-        --no-pager \
-        > "$BACKUP_DIR/systemd-enabled-services.txt" 2>/dev/null || true
-
-    success "Lista de servicios habilitados creada."
-
-fi
-
-# ------------------------------------------------------------
-# Permisos
-# ------------------------------------------------------------
-
-if [[ "$DRY_RUN" == false ]]; then
-
-    separator
-    echo "AJUSTANDO PERMISOS"
-    separator
-
-    chmod -R u+rwX,go-rwx "$BACKUP_DIR"
-
-    success "Permisos restrictivos aplicados."
-
-fi
-
-# ------------------------------------------------------------
-# Generar checksum
-# ------------------------------------------------------------
-
-if [[ "$DRY_RUN" == false ]]; then
-
-    separator
-    echo "CHECKSUM SHA-256"
-    separator
+    # --------------------------------------------------------
+    # Checksum
+    # --------------------------------------------------------
 
     (
         cd "$BACKUP_DIR"
@@ -902,12 +715,22 @@ if [[ "$DRY_RUN" == false ]]; then
             ! -name "SHA256SUMS" \
             -print0 |
             sort -z |
-            xargs -0 sha256sum
+            xargs -0 -r sha256sum
     ) > "$CHECKSUM_FILE"
 
     chmod 600 "$CHECKSUM_FILE"
 
-    success "SHA-256 generado."
+    if [[ "$EUID" -eq 0 && "$USER_NAME" != "root" ]]; then
+        chown "$USER_NAME":"$USER_GROUP" "$CHECKSUM_FILE" || FAILURES+=("propietario de SHA256SUMS")
+    fi
+
+    # Comprobar que lo escrito se puede volver a leer.
+    if (cd "$BACKUP_DIR" && sha256sum --check --quiet SHA256SUMS); then
+        success "SHA-256 generado y comprobado."
+    else
+        warning "La comprobación SHA-256 falló."
+        FAILURES+=("comprobación SHA-256")
+    fi
 
 fi
 
@@ -915,44 +738,29 @@ fi
 # Resumen
 # ------------------------------------------------------------
 
-separator
-echo "BACKUP COMPLETADO"
-separator
+section "RESUMEN"
 
 if [[ "$DRY_RUN" == true ]]; then
 
     echo
-    warning "MODO DRY-RUN"
+    warning "MODO DRY-RUN: no se creó ningún backup."
     echo
-    echo "No se creó ningún backup."
-    echo
-    echo "Ejecuta sin --dry-run para crear el backup."
+    echo "Ejecuta sin --dry-run para crearlo."
 
 else
 
     echo
-    echo "Backup:"
-    echo "$BACKUP_DIR"
-
+    echo "Backup:      $BACKUP_DIR"
+    echo "Manifiesto:  $MANIFEST_FILE"
+    echo "Restaurar:   $BACKUP_DIR/RESTORE.txt"
+    echo "Tamaño:      $(du -sh "$BACKUP_DIR" | cut -f1)"
+    echo "Archivos:    $(find "$BACKUP_DIR" -type f | wc -l)"
     echo
-    echo "Manifest:"
-    echo "$MANIFEST_FILE"
-
+    warning "Guárdalo como PRIVADO: tus archivos de configuración (.zshrc, .gitconfig,"
+    warning "ajustes de VS Code...) pueden contener tokens o contraseñas que tú pusiste."
     echo
-    echo "Checksum:"
-    echo "$CHECKSUM_FILE"
-
-    echo
-    echo "Tamaño:"
-    du -sh "$BACKUP_DIR"
-
-    echo
-    echo "Archivos:"
-    find "$BACKUP_DIR" -type f | wc -l
-
-    echo
-    echo "Permisos:"
-    stat -c '%A %U:%G %n' "$BACKUP_DIR"
+    warning "Recuerda: tus documentos y proyectos necesitan un backup aparte"
+    warning "(Déjà Dup o rsync a un disco externo)."
 
 fi
 
@@ -960,3 +768,9 @@ separator
 echo "UBUNTU TOOLKIT - CONFIG BACKUP $SCRIPT_VERSION"
 separator
 
+if (( ${#FAILURES[@]} > 0 )); then
+    echo
+    error "BACKUP INCOMPLETO. No se pudo respaldar:"
+    printf '    %s\n' "${FAILURES[@]}" >&2
+    exit "$EXIT_INCOMPLETE"
+fi

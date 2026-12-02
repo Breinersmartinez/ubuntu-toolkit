@@ -83,7 +83,7 @@ trap 'error_handler $LINENO' ERR
 # ------------------------------------------------------------
 
 show_banner() {
-    clear
+    clear 2>/dev/null || true
 
     echo
     echo "============================================================"
@@ -248,6 +248,14 @@ configure_path() {
 
         log_success "PATH ya está configurado en $shell_config."
         return
+    fi
+
+    # Copia de seguridad antes de tocar la configuración del shell.
+    if [[ -f "$shell_config" ]]; then
+        local rc_backup
+        rc_backup="${shell_config}.backup-ubuntu-toolkit-$(date '+%Y%m%d_%H%M%S')"
+        cp -a -- "$shell_config" "$rc_backup"
+        log_info "Copia de seguridad: $rc_backup"
     fi
 
     {

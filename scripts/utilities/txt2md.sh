@@ -273,7 +273,9 @@ convert_list_item() {
     fi
 
     # Lista numérica
-    if [[ "$line" =~ ^[[:space:]]*[0-9]+[.)][[:space:]]+(.+)$ ]]; then
+    local ordered_item_regex='^[[:space:]]*[0-9]+[.)][[:space:]]+(.+)$'
+
+    if [[ "$line" =~ $ordered_item_regex ]]; then
 
         local content="${BASH_REMATCH[1]}"
 
@@ -306,7 +308,9 @@ is_possible_title() {
         return 1
     fi
 
-    if [[ "$line" =~ ^[[:space:]]*[0-9]+[.)][[:space:]] ]]; then
+    local ordered_prefix_regex='^[[:space:]]*[0-9]+[.)][[:space:]]'
+
+    if [[ "$line" =~ $ordered_prefix_regex ]]; then
         return 1
     fi
 

@@ -219,7 +219,7 @@ fi
 # Encabezado
 # ------------------------------------------------------------
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo "             UBUNTU TOOLKIT"

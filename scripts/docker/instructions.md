@@ -1,47 +1,44 @@
-### 2. Dar permisos
+# Limpieza segura de Docker
+
+`cleanup.sh` libera espacio de Docker **sin borrar volúmenes**. En los volúmenes se guardan los datos de tus bases de datos y servicios (PostgreSQL, MySQL, Redis...), así que el script solo los lista.
+
+## Uso
 
 ```bash
-chmod +x limpiar-docker.sh
+./scripts/docker/cleanup.sh                     # interactivo, pregunta en cada paso
+./scripts/docker/cleanup.sh --dry-run           # ver qué haría, sin borrar nada
+./scripts/docker/cleanup.sh --safe              # solo caché de construcción, sin preguntas
+./scripts/docker/cleanup.sh --context default   # Docker Engine (/var/lib/docker)
+./scripts/docker/cleanup.sh --context desktop-linux   # Docker Desktop
 ```
 
-### 3. Ejecutarlo
+También desde la CLI:
 
 ```bash
-./limpiar-docker.sh
+./bin/ubuntu-toolkit docker-cleanup --dry-run
 ```
 
-Cuando aparezca:
+Si tienes Docker Engine y Docker Desktop instalados, el script pregunta qué contexto limpiar. Docker Engine guarda sus datos en la partición del sistema (`/`); Docker Desktop, en un disco virtual dentro de `~/.docker/desktop`.
 
-```text
-¿Continuar con la eliminación TOTAL? (escribe SI):
-```
+## Qué limpia
 
-escribe exactamente:
+| Paso | Qué es | ¿Se recupera? | En `--safe` |
+|---|---|---|---|
+| 1. Caché de construcción | Capas intermedias de `docker build` | Se regenera al construir | Sí |
+| 2. Imágenes sin contenedor | Se eligen una a una | Las públicas, con `docker pull`. Las construidas por ti, solo si conservas su Dockerfile | No |
+| 3. Contenedores detenidos | Se eligen uno a uno | No, si guardaste datos dentro | No |
 
-```text
-SI
-```
+## Qué no toca nunca
 
-### 4. ¿Qué va a eliminar?
+* Volúmenes (con o sin nombre)
+* Redes: no ocupan espacio y los contenedores detenidos pueden necesitarlas
+* Contenedores en ejecución
+* Contenedores con volúmenes anónimos: sin ellos no se sabría a quién pertenecen esos datos
+* Imágenes que usa algún contenedor, aunque esté detenido
 
-El script limpia:
-
-* 🛑 Contenedores detenidos y activos
-* 🗑️ Imágenes Docker
-* 💾 Volúmenes Docker
-* 🌐 Redes no utilizadas
-* 🏗️ Caché de Docker Build
-* 🧹 Recursos restantes de Docker
-
-Y al final vuelve a ejecutar:
+Si estás seguro de que un volumen no tiene datos útiles, bórralo a mano:
 
 ```bash
-docker ps -a
-docker images -a
-docker volume ls
-docker system df
+docker volume ls -f dangling=true
+docker volume rm NOMBRE
 ```
-
-para comprobar que quedó limpio.
-
-**Importante:** si tienes Docker Compose con PostgreSQL, MySQL, Redis, etc., **los datos guardados en volúmenes también se borrarán**. Si tu objetivo es recuperar espacio de la VM y no necesitas conservar absolutamente nada de Docker, este script es adecuado.

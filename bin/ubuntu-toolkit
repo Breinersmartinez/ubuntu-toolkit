@@ -2,7 +2,7 @@
 
 # ============================================================
 # Ubuntu Toolkit
-# Version: 0.1.0
+# Version: 0.2.0
 #
 # Main CLI / Menu
 #
@@ -22,7 +22,7 @@ set -Eeuo pipefail
 
 
 SCRIPT_NAME="$(basename "$0")"
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.2.0"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
@@ -30,10 +30,13 @@ PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 SYSTEM_DIR="$PROJECT_ROOT/scripts/system"
 DOCKER_DIR="$PROJECT_ROOT/scripts/docker"
 NETWORK_DIR="$PROJECT_ROOT/scripts/network"
-BACKUP_DIR="$PROJECT_ROOT/scripts/backup"
+BACKUP_SCRIPTS_DIR="$PROJECT_ROOT/scripts/backup"
 DEVELOPMENT_DIR="$PROJECT_ROOT/scripts/development"
 GIT_DIR="$PROJECT_ROOT/scripts/git"
 UTILITIES_DIR="$PROJECT_ROOT/scripts/utilities"
+
+# true en el menú interactivo, false en modo comando directo.
+INTERACTIVE=false
 
 
 # Colores
@@ -45,7 +48,6 @@ if [[ -t 1 ]]; then
     YELLOW='\033[1;33m'
     BLUE='\033[0;34m'
     CYAN='\033[0;36m'
-    MAGENTA='\033[0;35m'
     WHITE='\033[1;37m'
     RESET='\033[0m'
 else
@@ -54,7 +56,6 @@ else
     YELLOW=''
     BLUE=''
     CYAN=''
-    MAGENTA=''
     WHITE=''
     RESET=''
 fi
@@ -69,8 +70,10 @@ separator() {
 }
 
 pause() {
-    echo
-    read -rp "Presiona ENTER para continuar..."
+    if [[ "$INTERACTIVE" == true ]]; then
+        echo
+        read -rp "Presiona ENTER para continuar..." _
+    fi
 }
 
 info() {
@@ -93,85 +96,141 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
+confirm_action() {
+    local prompt="$1"
+    local answer
 
-# Ejecutar script
+    read -rp "$prompt [y/N]: " answer
+
+    [[ "$answer" =~ ^[YySs]$ ]]
+}
 
 
+# Ejecutar scripts
+
+
+# run_script [--root|--root-always] SCRIPT [ARGS...]
+#
+# --root:        necesita sudo, salvo con --dry-run, --status o --help.
+# --root-always: necesita sudo también en --dry-run, porque sin él el
+#                plan quedaría incompleto.
+#
+# Devuelve el código de salida del script sin cerrar el menú.
 run_script() {
 
+    local needs_root=false
+    local always_root=false
+    local no_elevate=false
+
+    case "${1:-}" in
+        --root)
+            needs_root=true
+            shift
+            ;;
+        --root-always)
+            needs_root=true
+            always_root=true
+            shift
+            ;;
+    esac
+
     local script="$1"
-    shift || true
+    shift
 
     if [[ ! -f "$script" ]]; then
         error "El script no existe:"
         error "$script"
-        pause
         return 1
     fi
 
-    if [[ ! -r "$script" ]]; then
-        error "El script no se puede leer:"
-        error "$script"
-        pause
-        return 1
+    local arg
+
+    for arg in "$@"; do
+        case "$arg" in
+            --status|--help|-h|--home)
+                no_elevate=true
+                ;;
+            --dry-run)
+                [[ "$always_root" == true ]] || no_elevate=true
+                ;;
+        esac
+    done
+
+    if [[ "$no_elevate" == true ]]; then
+        needs_root=false
     fi
 
     echo
-    info "Ejecutando:"
-    echo "$script"
+    info "Ejecutando: ${script#"$PROJECT_ROOT"/} $*"
+
+    if [[ "$needs_root" == true && "$EUID" -ne 0 && " $* " == *" --dry-run "* ]]; then
+        info "Pide sudo para medir carpetas del sistema. No cambia nada."
+    fi
 
     echo
 
-    # Ejecutamos explícitamente con Bash.
-    # Esto evita problemas si el usuario ejecuta
-    # accidentalmente el script mediante /bin/sh.
-    bash "$script" "$@"
+    local exit_code=0
 
-    local exit_code=$?
+    if [[ "$needs_root" == true && "$EUID" -ne 0 ]]; then
+        sudo bash "$script" "$@" || exit_code=$?
+    else
+        bash "$script" "$@" || exit_code=$?
+    fi
 
     echo
 
     if [[ "$exit_code" -eq 0 ]]; then
-        success "Operación finalizada correctamente."
+        success "Operación finalizada."
     else
-        error "El script terminó con código: $exit_code"
+        warning "El script terminó con código: $exit_code"
     fi
-
-    pause
 
     return "$exit_code"
 }
 
+# Versión para menús: nunca cierra el menú y espera ENTER al final.
+menu_run() {
+    run_script "$@" || true
+    pause
+}
 
-# Comprobar estructura
+menu_run_with_preview() {
+    preview_and_run "$@" || true
+    pause
+}
 
+# Muestra SIEMPRE el plan y pregunta antes de aplicarlo. Si el plan no
+# se puede calcular, no ofrece aplicar nada.
+preview_and_run() {
 
-check_project_structure() {
+    local root_flag=()
 
-    local missing=false
+    case "${1:-}" in
+        --root|--root-always)
+            root_flag=("$1")
+            shift
+            ;;
+    esac
 
-    local directories=(
-        "$SYSTEM_DIR"
-        "$DOCKER_DIR"
-        "$NETWORK_DIR"
-        "$BACKUP_DIR"
-        "$DEVELOPMENT_DIR"
-        "$GIT_DIR"
-        "$UTILITIES_DIR"
-    )
+    local script="$1"
+    shift
 
-    for directory in "${directories[@]}"; do
+    echo
+    info "Primero se muestra el plan, sin hacer cambios (dry-run)."
 
-        if [[ ! -d "$directory" ]]; then
-            warning "Directorio no encontrado: $directory"
-            missing=true
-        fi
-
-    done
-
-    if [[ "$missing" == true ]]; then
-        warning "Algunas categorías todavía no están implementadas."
+    if ! run_script "${root_flag[@]}" "$script" --dry-run "$@"; then
+        error "No se pudo calcular el plan. No se aplica nada."
+        return 1
     fi
+
+    echo
+
+    if ! confirm_action "¿Aplicar ahora? (cada paso vuelve a pedir confirmación)"; then
+        info "No se aplicaron cambios."
+        return 0
+    fi
+
+    run_script "${root_flag[@]}" "$script" "$@"
 }
 
 
@@ -180,36 +239,103 @@ check_project_structure() {
 
 show_banner() {
 
-    clear
+    clear 2>/dev/null || true
 
     echo
     echo -e "${CYAN}╔════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${CYAN}║${RESET}                    ${WHITE}UBUNTU TOOLKIT${RESET}                    ${CYAN}║${RESET}"
-    echo -e "${CYAN}║${RESET}                    Version $SCRIPT_VERSION                     ${CYAN}║${RESET}"
+    echo -e "${CYAN}║${RESET}                       ${WHITE}UBUNTU TOOLKIT${RESET}                       ${CYAN}║${RESET}"
+    echo -e "${CYAN}║${RESET}                       Versión $SCRIPT_VERSION                        ${CYAN}║${RESET}"
     echo -e "${CYAN}╚════════════════════════════════════════════════════════════╝${RESET}"
     echo
 
 }
 
-
-# Información rápida
-
-
 show_quick_info() {
 
-    echo -e "${BLUE}Sistema:${RESET} ${PRETTY_NAME:-Ubuntu}"
+    local pretty_name="Ubuntu"
 
     if [[ -r /etc/os-release ]]; then
-        # shellcheck disable=SC1091
-        source /etc/os-release
-
-        echo -e "${BLUE}Distribución:${RESET} ${PRETTY_NAME:-Desconocida}"
+        pretty_name="$(awk -F= '/^PRETTY_NAME=/ {gsub(/"/, "", $2); print $2}' /etc/os-release)"
     fi
 
-    echo -e "${BLUE}Kernel:${RESET} $(uname -r)"
-    echo -e "${BLUE}Usuario:${RESET} $(whoami)"
-    echo -e "${BLUE}Directorio:${RESET} $PROJECT_ROOT"
+    echo -e "${BLUE}Sistema:${RESET}  ${pretty_name:-Ubuntu}"
+    echo -e "${BLUE}Kernel:${RESET}   $(uname -r)"
+    echo -e "${BLUE}Usuario:${RESET}  $(whoami)"
+    echo -e "${BLUE}Disco /:${RESET}  $(df -h / | awk 'NR == 2 {print $3 " usados de " $2 " (" $5 ")"}')"
 
+}
+
+
+# Asistente completo
+
+
+full_wizard() {
+
+    show_banner
+
+    echo -e "${WHITE}ASISTENTE DE OPTIMIZACIÓN${RESET}"
+    separator
+
+    cat <<'EOF'
+
+Cada paso muestra antes su plan y pide confirmación:
+
+  1. Backup de tu configuración (shell, Git, GNOME, VS Code,
+     marcadores). No requiere sudo. Si no se completa, se detiene.
+  2. Optimizar rendimiento: ZRAM, memoria, servicios, arranque.
+     Todo es reversible con "Revertir optimizaciones".
+     Lo que no se recupera: registros antiguos del sistema (journal).
+  3. Liberar espacio: cachés, y lo que tú elijas de Docker, papelera
+     e instaladores. Lo que se borra en este paso no se recupera.
+
+Recomendado antes de empezar: copia tus documentos a un disco
+externo (Déjà Dup o rsync). El paso 1 solo guarda configuración.
+EOF
+
+    echo
+
+    if ! confirm_action "¿Empezar?"; then
+        return
+    fi
+
+    separator
+    echo -e "${WHITE}PASO 1/3 - BACKUP DE CONFIGURACIÓN${RESET}"
+
+    # Sin un backup completo no se sigue: el script devuelve error si se
+    # cancela o si algún elemento no se pudo copiar.
+    if ! run_script "$BACKUP_SCRIPTS_DIR/backup-config.sh" --all; then
+        error "El backup se canceló o quedó incompleto. El asistente se detiene."
+        echo "No se ha aplicado ningún cambio en el sistema."
+        pause
+        return
+    fi
+
+    separator
+    echo -e "${WHITE}PASO 2/3 - OPTIMIZAR RENDIMIENTO${RESET}"
+
+    if ! preview_and_run --root "$SYSTEM_DIR/optimize.sh"; then
+        error "La optimización no terminó bien. El asistente se detiene."
+        echo "Para revertir lo aplicado: $SCRIPT_DIR/$SCRIPT_NAME optimize-restore"
+        pause
+        return
+    fi
+
+    separator
+    echo -e "${WHITE}PASO 3/3 - LIBERAR ESPACIO${RESET}"
+
+    if ! preview_and_run --root-always "$SYSTEM_DIR/space-cleanup.sh"; then
+        warning "La limpieza no terminó bien. Revisa los mensajes anteriores."
+    fi
+
+    separator
+    success "Asistente terminado."
+    echo
+    warning "Reinicia el equipo para que todos los cambios tengan efecto."
+    echo
+    echo "Para deshacer las optimizaciones: menú System > Revertir optimizaciones"
+    echo "o: $SCRIPT_DIR/$SCRIPT_NAME optimize-restore"
+
+    pause
 }
 
 
@@ -226,9 +352,14 @@ system_menu() {
         separator
 
         echo
-        echo "1) Información del sistema"
-        echo "2) Comprobar almacenamiento"
-        echo "3) Mantenimiento seguro"
+        echo "1) Asistente completo (backup + optimizar + liberar espacio)"
+        echo "2) Optimizar rendimiento (ZRAM, memoria, servicios, arranque)"
+        echo "3) Liberar espacio en disco"
+        echo "4) Mantenimiento seguro (actualizaciones y limpieza básica)"
+        echo "5) Estado de las optimizaciones"
+        echo "6) Revertir optimizaciones"
+        echo "7) Información del sistema"
+        echo "8) Comprobar almacenamiento"
         echo "0) Volver"
 
         echo
@@ -238,15 +369,35 @@ system_menu() {
         case "$option" in
 
             1)
-                run_script "$SYSTEM_DIR/system-info.sh"
+                full_wizard
                 ;;
 
             2)
-                run_script "$SYSTEM_DIR/disk-check.sh"
+                menu_run_with_preview --root "$SYSTEM_DIR/optimize.sh"
                 ;;
 
             3)
-                run_maintenance
+                menu_run_with_preview --root-always "$SYSTEM_DIR/space-cleanup.sh"
+                ;;
+
+            4)
+                menu_run_with_preview --root "$SYSTEM_DIR/maintenance.sh"
+                ;;
+
+            5)
+                menu_run "$SYSTEM_DIR/optimize.sh" --status
+                ;;
+
+            6)
+                menu_run --root "$SYSTEM_DIR/optimize.sh" --restore
+                ;;
+
+            7)
+                menu_run "$SYSTEM_DIR/system-info.sh"
+                ;;
+
+            8)
+                menu_run "$SYSTEM_DIR/disk-check.sh"
                 ;;
 
             0)
@@ -264,96 +415,6 @@ system_menu() {
 }
 
 
-# Maintenance
-
-
-run_maintenance() {
-
-    local script="$SYSTEM_DIR/maintenance.sh"
-
-    if [[ ! -f "$script" ]]; then
-        error "No se encontró maintenance.sh."
-        pause
-        return
-    fi
-
-    echo
-    warning "MANTENIMIENTO DEL SISTEMA"
-    echo
-    echo "Este módulo puede modificar el sistema."
-    echo
-    echo "Incluye:"
-    echo
-    echo "  - Limpieza segura de APT"
-    echo "  - Actualización opcional"
-    echo "  - Verificación DPKG"
-    echo "  - Ajustes opcionales de memoria"
-    echo "  - Configuración de TRIM"
-    echo "  - Limpieza de temporales"
-    echo
-    echo "No incluye:"
-    echo
-    echo "  - apt autoremove"
-    echo "  - eliminación de Docker"
-    echo "  - eliminación de perfiles"
-    echo "  - modificación de /etc/fstab"
-    echo
-    echo "Se recomienda ejecutar primero:"
-    echo
-    echo "  maintenance.sh --dry-run"
-    echo
-
-    if ! confirm_action "¿Continuar con mantenimiento?"; then
-        info "Operación cancelada."
-        pause
-        return
-    fi
-
-    echo
-
-    if [[ "$EUID" -ne 0 ]]; then
-
-        info "El mantenimiento requiere privilegios administrativos."
-
-        echo
-
-        sudo bash "$script"
-
-    else
-
-        bash "$script"
-
-    fi
-
-    local exit_code=$?
-
-    echo
-
-    if [[ "$exit_code" -eq 0 ]]; then
-        success "Mantenimiento finalizado."
-    else
-        error "Mantenimiento terminó con código: $exit_code"
-    fi
-
-    pause
-}
-
-
-# Confirmación
-
-
-confirm_action() {
-
-    local prompt="$1"
-    local answer
-
-    read -rp "$prompt [y/N]: " answer
-
-    [[ "$answer" =~ ^[Yy]$ ]]
-
-}
-
-
 # Menú Docker
 
 
@@ -368,7 +429,7 @@ docker_menu() {
 
         echo
         echo "1) Información de Docker"
-        echo "2) Limpieza de Docker"
+        echo "2) Limpieza segura (nunca borra volúmenes)"
         echo "0) Volver"
 
         echo
@@ -378,15 +439,11 @@ docker_menu() {
         case "$option" in
 
             1)
-                run_optional_script \
-                    "$DOCKER_DIR/info.sh" \
-                    "docker/info.sh"
+                menu_run "$DOCKER_DIR/info.sh"
                 ;;
 
             2)
-                run_optional_script \
-                    "$DOCKER_DIR/cleanup.sh" \
-                    "docker/cleanup.sh"
+                menu_run "$DOCKER_DIR/cleanup.sh"
                 ;;
 
             0)
@@ -427,9 +484,7 @@ network_menu() {
         case "$option" in
 
             1)
-                run_optional_script \
-                    "$NETWORK_DIR/network-check.sh" \
-                    "network/network-check.sh"
+                menu_run "$NETWORK_DIR/network-check.sh"
                 ;;
 
             0)
@@ -460,7 +515,9 @@ backup_menu() {
         separator
 
         echo
-        echo "1) Backup de configuraciones"
+        echo "1) Backup de configuraciones (shell, Git, GNOME, paquetes)"
+        echo "2) Backup completo de configuraciones (+ VS Code, marcadores, ~/.ssh/config)"
+        echo "3) Ver qué se respaldaría (dry-run)"
         echo "0) Volver"
 
         echo
@@ -470,9 +527,15 @@ backup_menu() {
         case "$option" in
 
             1)
-                run_optional_script \
-                    "$BACKUP_DIR/backup-config.sh" \
-                    "backup/backup-config.sh"
+                menu_run "$BACKUP_SCRIPTS_DIR/backup-config.sh"
+                ;;
+
+            2)
+                menu_run "$BACKUP_SCRIPTS_DIR/backup-config.sh" --all
+                ;;
+
+            3)
+                menu_run "$BACKUP_SCRIPTS_DIR/backup-config.sh" --dry-run --all
                 ;;
 
             0)
@@ -514,15 +577,11 @@ development_menu() {
         case "$option" in
 
             1)
-                run_optional_script \
-                    "$DEVELOPMENT_DIR/dev-setup.sh" \
-                    "development/dev-setup.sh"
+                menu_run --root "$DEVELOPMENT_DIR/dev-setup.sh"
                 ;;
 
             2)
-                run_optional_script \
-                    "$DEVELOPMENT_DIR/new-project.sh" \
-                    "development/new-project.sh"
+                menu_run "$DEVELOPMENT_DIR/new-project.sh"
                 ;;
 
             0)
@@ -563,9 +622,7 @@ git_menu() {
         case "$option" in
 
             1)
-                run_optional_script \
-                    "$GIT_DIR/git-workflow.sh" \
-                    "git/git-workflow.sh"
+                menu_run "$GIT_DIR/git-workflow.sh"
                 ;;
 
             0)
@@ -597,7 +654,7 @@ utilities_menu() {
 
         echo
         echo "1) TXT → Markdown"
-        echo "2) Limpiar Downloads"
+        echo "2) Limpiar carpeta de descargas"
         echo "0) Volver"
 
         echo
@@ -607,15 +664,11 @@ utilities_menu() {
         case "$option" in
 
             1)
-                run_optional_script \
-                    "$UTILITIES_DIR/txt2md.sh" \
-                    "utilities/txt2md.sh"
+                menu_run "$UTILITIES_DIR/txt2md.sh"
                 ;;
 
             2)
-                run_optional_script \
-                    "$UTILITIES_DIR/downloads-cleanup.sh" \
-                    "utilities/downloads-cleanup.sh"
+                menu_run "$UTILITIES_DIR/downloads-cleanup.sh"
                 ;;
 
             0)
@@ -633,7 +686,7 @@ utilities_menu() {
 }
 
 
-# Menú OpenCode
+# OpenCode
 
 
 ensure_opencode_in_path() {
@@ -676,10 +729,11 @@ show_opencode_version() {
     ensure_opencode_in_path
 
     echo
+
     if command_exists opencode; then
         info "Ejecutando: opencode --version"
         echo
-        opencode --version
+        opencode --version || true
     else
         error "opencode no está disponible en PATH."
         warning "Instala OpenCode o asegúrate de que ~/.local/bin esté en tu PATH."
@@ -693,6 +747,7 @@ show_opencode_location() {
     ensure_opencode_in_path
 
     echo
+
     if command_exists opencode; then
         info "Ejecutando: command -v opencode"
         echo
@@ -709,7 +764,7 @@ opencode_menu() {
 
     while true; do
 
-show_banner
+        show_banner
 
         echo -e "${WHITE}OPENCODE${RESET}"
         separator
@@ -728,7 +783,7 @@ show_banner
         case "$option" in
 
             1)
-                run_script "$DEVELOPMENT_DIR/install-opencode.sh"
+                menu_run "$DEVELOPMENT_DIR/install-opencode.sh"
                 ;;
 
             2)
@@ -758,40 +813,12 @@ show_banner
 }
 
 
-# Scripts opcionales
-
-
-run_optional_script() {
-
-    local script="$1"
-    local relative_path="$2"
-
-    if [[ ! -f "$script" ]]; then
-
-        echo
-        warning "Esta función todavía no está implementada."
-
-        echo
-        echo "Script esperado:"
-        echo "$relative_path"
-
-        echo
-        echo "Puedes añadirlo posteriormente al proyecto."
-
-        pause
-        return
-
-    fi
-
-    run_script "$script"
-
-}
-
-
 # Menú principal
 
 
 main_menu() {
+
+    INTERACTIVE=true
 
     while true; do
 
@@ -802,7 +829,7 @@ main_menu() {
         separator
 
         echo
-        echo "1) System"
+        echo "1) System       Optimizar, liberar espacio, mantenimiento"
         echo "2) Docker"
         echo "3) Network"
         echo "4) Backup"
@@ -818,40 +845,17 @@ main_menu() {
 
         case "$option" in
 
-            1)
-                system_menu
-                ;;
-
-            2)
-                docker_menu
-                ;;
-
-            3)
-                network_menu
-                ;;
-
-            4)
-                backup_menu
-                ;;
-
-            5)
-                development_menu
-                ;;
-
-            6)
-                git_menu
-                ;;
-
-            7)
-                utilities_menu
-                ;;
-
-            8)
-                opencode_menu
-                ;;
+            1) system_menu ;;
+            2) docker_menu ;;
+            3) network_menu ;;
+            4) backup_menu ;;
+            5) development_menu ;;
+            6) git_menu ;;
+            7) utilities_menu ;;
+            8) opencode_menu ;;
 
             0)
-                clear
+                clear 2>/dev/null || true
                 echo
                 echo "Ubuntu Toolkit finalizado."
                 echo
@@ -869,121 +873,105 @@ main_menu() {
 }
 
 
+# Ayuda
+
+
+show_help() {
+    cat <<EOF
+
+Ubuntu Toolkit $SCRIPT_VERSION
+
+Uso:
+
+    $0                  Menú interactivo
+    $0 COMANDO [opciones]
+
+Optimización (recomendado en este orden):
+
+    backup-config       Backup de configuración (añade --all para VS Code,
+                        marcadores y ~/.ssh/config)
+    optimize            ZRAM, memoria, servicios y arranque (pide sudo)
+    space-cleanup       Liberar espacio: cachés y restos (pide sudo)
+
+    optimize-status     Ver el estado de las optimizaciones
+    optimize-restore    Revertir todas las optimizaciones
+
+Sistema:
+
+    maintenance         Actualizaciones y limpieza básica (pide sudo)
+    system-info         Información del sistema
+    disk-check          Diagnóstico de almacenamiento
+
+Otros:
+
+    docker-info         Información de Docker
+    docker-cleanup      Limpieza segura de Docker (nunca borra volúmenes)
+    network-check       Diagnóstico de red
+    downloads-cleanup   Limpiar la carpeta de descargas
+    git-workflow        Herramientas para Git
+    new-project         Crear un proyecto
+    dev-setup           Preparar entorno de desarrollo (pide sudo)
+    txt2md              Convertir TXT a Markdown
+    opencode            Menú de OpenCode
+    opencode-install | opencode-check | opencode-version | opencode-location
+
+Los comandos aceptan las opciones de cada script, por ejemplo:
+
+    $0 optimize --dry-run
+    $0 space-cleanup --dry-run       (pide sudo para medir /; no borra)
+    $0 maintenance --dry-run
+
+EOF
+}
+
+
 # CLI directo
 
 
 run_direct_command() {
 
     local command="$1"
-    shift || true
+    shift
 
     case "$command" in
 
-        system-info)
-            run_script "$SYSTEM_DIR/system-info.sh" "$@"
-            ;;
+        backup-config)     run_script "$BACKUP_SCRIPTS_DIR/backup-config.sh" "$@" ;;
+        optimize)          run_script --root "$SYSTEM_DIR/optimize.sh" "$@" ;;
+        optimize-status)   run_script "$SYSTEM_DIR/optimize.sh" --status ;;
+        optimize-restore)  run_script --root "$SYSTEM_DIR/optimize.sh" --restore ;;
+        space-cleanup)     run_script --root-always "$SYSTEM_DIR/space-cleanup.sh" "$@" ;;
+        maintenance)       run_script --root "$SYSTEM_DIR/maintenance.sh" "$@" ;;
+        system-info)       run_script "$SYSTEM_DIR/system-info.sh" "$@" ;;
+        disk-check)        run_script "$SYSTEM_DIR/disk-check.sh" "$@" ;;
+        docker-info)       run_script "$DOCKER_DIR/info.sh" "$@" ;;
+        docker-cleanup)    run_script "$DOCKER_DIR/cleanup.sh" "$@" ;;
+        network-check)     run_script "$NETWORK_DIR/network-check.sh" "$@" ;;
+        downloads-cleanup) run_script "$UTILITIES_DIR/downloads-cleanup.sh" "$@" ;;
+        git-workflow)      run_script "$GIT_DIR/git-workflow.sh" "$@" ;;
+        new-project)       run_script "$DEVELOPMENT_DIR/new-project.sh" "$@" ;;
+        dev-setup)         run_script --root "$DEVELOPMENT_DIR/dev-setup.sh" "$@" ;;
+        txt2md)            run_script "$UTILITIES_DIR/txt2md.sh" "$@" ;;
 
-        disk-check)
-            run_script "$SYSTEM_DIR/disk-check.sh" "$@"
-            ;;
-
-        maintenance)
-
-            if [[ "$EUID" -ne 0 ]]; then
-                sudo bash "$SYSTEM_DIR/maintenance.sh" "$@"
-            else
-                bash "$SYSTEM_DIR/maintenance.sh" "$@"
-            fi
-
-            ;;
-
-        docker-cleanup)
-            run_optional_script \
-                "$DOCKER_DIR/cleanup.sh" \
-                "docker/cleanup.sh"
-            ;;
-
-        network-check)
-            run_optional_script \
-                "$NETWORK_DIR/network-check.sh" \
-                "network/network-check.sh"
-            ;;
-
-        opencode)
-            opencode_menu
-            ;;
-
-        opencode-install)
-            run_script "$DEVELOPMENT_DIR/install-opencode.sh" "$@"
-            ;;
-
-        opencode-check)
-            verify_opencode_installation
-            ;;
-
-        opencode-version)
-            show_opencode_version
-            ;;
-
-        opencode-location)
-            show_opencode_location
-            ;;
+        opencode)          INTERACTIVE=true; opencode_menu ;;
+        opencode-install)  run_script "$DEVELOPMENT_DIR/install-opencode.sh" "$@" ;;
+        opencode-check)    verify_opencode_installation ;;
+        opencode-version)  show_opencode_version ;;
+        opencode-location) show_opencode_location ;;
 
         --version|-v)
-
             echo "Ubuntu Toolkit $SCRIPT_VERSION"
             ;;
 
-        --help|-h)
-
-            cat <<EOF
-
-Ubuntu Toolkit $SCRIPT_VERSION
-
-Uso:
-
-    ./ubuntu-toolkit
-    ./ubuntu-toolkit system-info
-    ./ubuntu-toolkit disk-check
-    ./ubuntu-toolkit maintenance
-    ./ubuntu-toolkit maintenance --dry-run
-    ./ubuntu-toolkit opencode
-    ./ubuntu-toolkit opencode-install
-    ./ubuntu-toolkit opencode-check
-    ./ubuntu-toolkit opencode-version
-    ./ubuntu-toolkit opencode-location
-    ./ubuntu-toolkit --version
-    ./ubuntu-toolkit --help
-
-Comandos:
-
-    system-info       Información del sistema
-    disk-check        Diagnóstico de almacenamiento
-    maintenance       Mantenimiento seguro
-    docker-cleanup    Limpieza de Docker
-    network-check     Diagnóstico de red
-    opencode          Menú interactivo de OpenCode
-    opencode-install  Instalar OpenCode
-    opencode-check    Verificar instalación de OpenCode
-    opencode-version  Mostrar versión de OpenCode
-    opencode-location Ver ubicación de OpenCode
-
-Sin argumentos:
-
-    Abre el menú interactivo.
-
-EOF
+        --help|-h|help)
+            show_help
             ;;
 
         *)
-
             error "Comando desconocido: $command"
-
             echo
             echo "Ejecuta:"
             echo
-            echo "    ./ubuntu-toolkit --help"
-
+            echo "    $SCRIPT_NAME --help"
             return 1
             ;;
 
@@ -994,15 +982,8 @@ EOF
 # Main
 
 
-check_project_structure
-
 if [[ $# -gt 0 ]]; then
-
     run_direct_command "$@"
-
 else
-
     main_menu
-
 fi
-

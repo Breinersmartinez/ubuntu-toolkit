@@ -10,6 +10,9 @@ El proyecto está diseñado bajo una filosofía de **Safe by Default**: los scri
 
 ## Características
 
+* Optimización de rendimiento reversible (ZRAM, memoria, servicios, arranque)
+* Liberación de espacio: cachés regenerables y lo que tú elijas
+* Asistente completo: backup → optimizar → liberar espacio
 * Mantenimiento seguro de Ubuntu
 * Información y diagnóstico del sistema
 * Gestión y limpieza de Docker
@@ -85,6 +88,8 @@ ubuntu-toolkit/
 ├── scripts/
 │   │
 │   ├── system/
+│   │   ├── optimize.sh
+│   │   ├── space-cleanup.sh
 │   │   ├── maintenance.sh
 │   │   ├── system-info.sh
 │   │   └── disk-check.sh
@@ -111,16 +116,8 @@ ubuntu-toolkit/
 │       ├── txt2md.sh
 │       └── downloads-cleanup.sh
 │
-├── lib/
-│   ├── common.sh
-│   ├── logging.sh
-│   ├── apt.sh
-│   └── backup.sh
-│
 ├── config/
 │   └── default.conf
-│
-├── tests/
 │
 └── docs/
     ├── installation.md
@@ -185,6 +182,77 @@ bash scripts/system/maintenance.sh
 
 ---
 
+## Optimizar el equipo
+
+La forma recomendada es el asistente del menú:
+
+```bash
+./bin/ubuntu-toolkit        # System > Asistente completo
+```
+
+Hace tres pasos, cada uno con confirmación:
+
+1. `backup-config.sh --all`: copia de tu configuración (shell, Git, GNOME, VS Code, marcadores). No requiere sudo.
+2. `optimize.sh`: rendimiento.
+3. `space-cleanup.sh`: espacio en disco.
+
+Antes de aplicar nada puedes ver el plan:
+
+```bash
+./bin/ubuntu-toolkit optimize --dry-run
+./bin/ubuntu-toolkit space-cleanup --dry-run
+```
+
+### Rendimiento: `optimize.sh`
+
+| Paso | Qué hace | Por qué |
+|---|---|---|
+| ZRAM | Swap comprimida en RAM (`systemd-zram-generator`, zstd, la mitad de la RAM) | Mucho más rápida que la swap en disco; es la misma idea que la memoria comprimida de macOS |
+| Memoria (sysctl) | Perfil para ZRAM: `swappiness=180`, `page-cluster=0`, escrituras al disco en tandas pequeñas | Valores recomendados en ArchWiki para ZRAM; evitan tirones al copiar archivos grandes |
+| Servicios | Pasa a inicio manual los servicios pesados que arrancan solos (Docker, PostgreSQL, nginx, Ollama, libvirt, postfix...) | Menos RAM ocupada y arranque más rápido. No los desinstala ni borra sus datos |
+| GRUB | Reduce la espera del menú de arranque a 3 s | Arranque más rápido; el menú sigue disponible pulsando Esc |
+| Energía | Perfil `performance` si está disponible | Mejor respuesta |
+| Journal | Limita los logs del sistema a 500 MB | Menos disco ocupado |
+| Snap | Guarda solo 2 revisiones por aplicación | Menos disco ocupado |
+
+Todo es reversible. Cada archivo se copia antes de modificarse y cada cambio queda registrado en `/var/lib/ubuntu-toolkit/optimize`:
+
+```bash
+./bin/ubuntu-toolkit optimize-status     # ver el estado
+./bin/ubuntu-toolkit optimize-restore    # deshacer todos los cambios
+```
+
+Al aplicar el primer cambio se guarda también una copia del script, para poder revertir aunque el repositorio se mueva o se borre:
+
+```bash
+sudo bash /var/lib/ubuntu-toolkit/optimize/optimize.sh --restore
+```
+
+Si algún cambio no se puede revertir, sigue anotado con su original y se puede reintentar. No se recuperan los registros antiguos que borra el límite del journal, y `systemd-zram-generator` queda instalado pero sin uso.
+
+`optimize.sh` no toca `/home`, `/etc/fstab`, paquetes instalados, contenedores, volúmenes ni bases de datos, y no detiene servicios en ejecución (salvo reiniciar el propio journal al limitarlo).
+
+### Espacio en disco: `space-cleanup.sh`
+
+Con `sudo` limpia también la partición del sistema (`/`):
+
+* Mide lo que ocupa `/`, incluidas carpetas que solo ve root (Docker Engine, Ollama, Snap...).
+* Logs antiguos del journal, revisiones deshabilitadas de Snap, runtimes de Flatpak sin uso y caché de APT.
+* Abre la limpieza segura de Docker Engine.
+* Opcional: reduce `/swapfile` a 4 GiB, comprobando antes que hay memoria libre suficiente. No modifica `/etc/fstab`.
+
+En tu carpeta personal:
+
+* Cachés de pip, npm, yarn, Trivy, miniaturas y navegadores (solo la caché web, nunca el perfil).
+* Índices y cachés de versiones antiguas de los IDE de JetBrains. Nunca el historial local, los chats, los plugins ni los ajustes.
+* Instaladores `.deb` sueltos en `~`.
+* Papelera: muestra lo más grande y pide escribir `VACIAR`.
+* Mueve los logs y backups de ejecuciones anteriores a `~/ubuntu-toolkit-backups/legacy`.
+
+Las cachés e instaladores de tu carpeta personal solo se borran dentro de una lista de rutas permitidas. La papelera, el journal, Snap, Flatpak, APT, Docker y el swapfile usan sus propias herramientas y piden confirmación aparte. `~/.config`, `~/.ssh`, `~/.gnupg`, `~/.mozilla`, los llaveros y los enlaces simbólicos están bloqueados siempre.
+
+---
+
 ## Mantenimiento de Ubuntu
 
 Ejecutar:
@@ -202,7 +270,9 @@ Los scripts de mantenimiento deben priorizar:
 * No eliminar Docker.
 * No ejecutar `apt autoremove` automáticamente.
 * Crear backups antes de modificar configuraciones importantes.
-* Registrar las operaciones realizadas.
+* Registrar las operaciones realizadas en `~/.local/state/ubuntu-toolkit/logs`.
+
+Desde la versión 0.2.0, `maintenance.sh` ya no modifica sysctl: los ajustes de memoria los aplica `optimize.sh`, que permite revertirlos.
 
 Cuando esté disponible, se recomienda utilizar un modo de simulación:
 
@@ -515,18 +585,13 @@ Las herramientas Docker están orientadas a ayudar a controlar el almacenamiento
 Ejemplo:
 
 ```bash
-./scripts/docker/cleanup.sh
+./scripts/docker/cleanup.sh --dry-run
+./scripts/docker/cleanup.sh --context default
 ```
 
-Antes de eliminar recursos, el script debe mostrar qué se va a eliminar y solicitar confirmación.
+La caché de construcción se confirma aparte. Las imágenes y los contenedores detenidos se eligen uno a uno, y los contenedores con volúmenes anónimos están protegidos.
 
-Se busca evitar eliminar accidentalmente:
-
-```text
-Contenedores en ejecución
-Volúmenes utilizados
-Imágenes necesarias
-```
+**Nunca borra volúmenes** ni contenedores en ejecución: los volúmenes solo se listan. Ver [scripts/docker/instructions.md](scripts/docker/instructions.md).
 
 ---
 
@@ -582,10 +647,21 @@ Las herramientas que modifican configuraciones importantes deben crear backups a
 
 Los backups deben almacenarse fuera del repositorio.
 
-Ejemplo:
+`backup-config.sh` no requiere sudo y guarda en `~/ubuntu-toolkit-backups/backup-FECHA/`:
 
-```text
-~/ubuntu-toolkit-backups/
+* Shell (bash y zsh), Git, ajustes de GNOME (también como texto para `dconf load`), GTK y terminal.
+* Con `--all`: ajustes y extensiones de VS Code, marcadores de Brave y Chrome, y `~/.ssh/config`.
+* Listas de paquetes, repositorios, servicios, sysctl y GRUB.
+* `RESTORE.txt` con las instrucciones para restaurar.
+
+Nunca copia claves SSH o GPG, ni contraseñas, cookies o sesiones de navegador. Los archivos que sí copia (`.zshrc`, `.gitconfig`, ajustes de VS Code...) pueden contener tokens que tú hayas escrito: guarda el backup como privado.
+
+Devuelve 0 si está completo, 10 si se cancela y 11 si algo no se pudo copiar. El asistente solo continúa con 0.
+
+Es un backup de configuración. Tus documentos y proyectos necesitan un backup aparte (Déjà Dup o rsync a un disco externo).
+
+```bash
+./bin/ubuntu-toolkit backup-config --all
 ```
 
 Nunca se deben subir backups personales al repositorio.
@@ -705,7 +781,7 @@ find scripts -type f -name "*.sh" -print0 | xargs -0 -n1 shellcheck
 Objetivo:
 
 ```bash
-ubuntu-toolkit
+./bin/ubuntu-toolkit
 ```
 
 Con un menú centralizado:

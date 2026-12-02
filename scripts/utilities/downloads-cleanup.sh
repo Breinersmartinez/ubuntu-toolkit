@@ -2,14 +2,15 @@
 
 # ============================================================
 # Ubuntu Toolkit - Downloads Cleanup
-# Version: 0.1.0
+# Version: 0.2.0
 #
 # Herramienta segura para analizar y limpiar ~/Downloads.
 #
 # Filosofía:
 #   - Safe by default
 #   - No eliminar automáticamente
-#   - Nunca salir de ~/Downloads
+#   - Nunca salir de la carpeta de descargas
+#     (se detecta según el idioma: ~/Descargas, ~/Downloads...)
 #   - Confirmar operaciones destructivas
 #   - Permitir dry-run
 #   - Preferir cuarentena sobre eliminación
@@ -39,18 +40,44 @@
 set -Eeuo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.2.0"
 
 # ------------------------------------------------------------
 # Configuración
 # ------------------------------------------------------------
 
-DOWNLOADS_DIR="${DOWNLOADS_DIR:-$HOME/Downloads}"
+# Carpeta de descargas real del usuario. En Ubuntu en español es
+# ~/Descargas; xdg-user-dir la devuelve según el idioma del sistema.
+detect_downloads_dir() {
+    local dir=""
+
+    if command -v xdg-user-dir >/dev/null 2>&1; then
+        dir="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+    fi
+
+    # xdg-user-dir devuelve $HOME si la carpeta no está configurada.
+    if [[ -n "$dir" && "$dir" != "$HOME" && -d "$dir" ]]; then
+        echo "$dir"
+        return
+    fi
+
+    for dir in "$HOME/Descargas" "$HOME/Downloads"; do
+        if [[ -d "$dir" ]]; then
+            echo "$dir"
+            return
+        fi
+    done
+
+    echo "$HOME/Downloads"
+}
+
+DOWNLOADS_DIR="${DOWNLOADS_DIR:-$(detect_downloads_dir)}"
 
 TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
 
 QUARANTINE_DIR="$DOWNLOADS_DIR/.ubuntu-toolkit-quarantine"
-LOG_FILE="$HOME/downloads-cleanup-$TIMESTAMP.log"
+LOG_DIR="$HOME/.local/state/ubuntu-toolkit/logs"
+LOG_FILE="$LOG_DIR/downloads-cleanup-$TIMESTAMP.log"
 
 DRY_RUN=false
 
@@ -116,7 +143,7 @@ confirm() {
 
     read -rp "$prompt [y/N]: " answer
 
-    [[ "$answer" =~ ^[Yy]$ ]]
+    [[ "$answer" =~ ^[YySs]$ ]]
 }
 
 # ------------------------------------------------------------
@@ -244,6 +271,7 @@ fi
 
 if [[ "$DRY_RUN" == false ]]; then
 
+    mkdir -p "$LOG_DIR"
     touch "$LOG_FILE"
 
     exec > >(tee -a "$LOG_FILE") 2>&1
@@ -809,7 +837,8 @@ parse_selection() {
 
         else
 
-            warning "Selección ignorada: $number"
+            # A stderr: la salida estándar se lee como lista de números.
+            warning "Selección ignorada: $number" >&2
 
         fi
 
@@ -1242,7 +1271,7 @@ empty_quarantine() {
 
 show_menu() {
 
-    clear
+    clear 2>/dev/null || true
 
     separator
     echo "          UBUNTU TOOLKIT"
@@ -1327,7 +1356,7 @@ while true; do
 
         0)
 
-            clear
+            clear 2>/dev/null || true
 
             echo
             success "Downloads Cleanup finalizado."

@@ -957,7 +957,7 @@ create_ssh_key() {
 
 show_menu() {
 
-    clear
+    clear 2>/dev/null || true
 
     separator
     echo "              UBUNTU TOOLKIT"
@@ -1058,7 +1058,7 @@ while true; do
             ;;
 
         0)
-            clear
+            clear 2>/dev/null || true
             echo
             success "Git Workflow finalizado."
             echo

@@ -219,7 +219,7 @@ HOSTNAME_VALUE="$(hostname 2>/dev/null || echo "unknown")"
 # Encabezado
 # ------------------------------------------------------------
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo "             UBUNTU TOOLKIT"

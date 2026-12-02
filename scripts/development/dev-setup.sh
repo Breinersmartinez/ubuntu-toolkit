@@ -221,7 +221,7 @@ fi
 # Información inicial
 # ------------------------------------------------------------
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo "             UBUNTU TOOLKIT"
@@ -887,7 +887,7 @@ if command_exists snap; then
     echo
     echo "Verificando VS Code:"
 
-    if snap list 2>/dev/null | grep -qi '^code[[:space:]]'; then
+    if snap list 2>/dev/null | grep -i '^code[[:space:]]' >/dev/null; then
 
         warning "VS Code está instalado mediante Snap."
 
@@ -900,7 +900,7 @@ if command_exists snap; then
     echo
     echo "Verificando Postman:"
 
-    if snap list 2>/dev/null | grep -qi '^postman[[:space:]]'; then
+    if snap list 2>/dev/null | grep -i '^postman[[:space:]]' >/dev/null; then
 
         warning "Postman está instalado mediante Snap."
 

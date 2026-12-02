@@ -193,11 +193,21 @@ if [[ "$SAVE_REPORT" == true && -z "$OUTPUT_FILE" ]]; then
 
 fi
 
+if [[ "$SAVE_REPORT" == true ]]; then
+
+    mkdir -p "$(dirname "$OUTPUT_FILE")"
+    : > "$OUTPUT_FILE"
+
+    # Pantalla con colores; el archivo se guarda como texto plano.
+    exec > >(tee >(sed -u -E 's/\x1B\[[0-9;]*[A-Za-z]//g' >> "$OUTPUT_FILE")) 2>&1
+
+fi
+
 
 # Encabezado
 
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo -e "${MAGENTA}           UBUNTU TOOLKIT${RESET}"
@@ -325,7 +335,7 @@ free -h
 echo
 echo "Swap:"
 
-if swapon --show --noheadings 2>/dev/null | grep -q .; then
+if swapon --show --noheadings 2>/dev/null | grep . >/dev/null; then
     swapon --show
 else
     warning "No hay swap activa."
@@ -336,7 +346,7 @@ echo "ZRAM:"
 
 if command_exists zramctl; then
 
-    if zramctl --noheadings 2>/dev/null | grep -q .; then
+    if zramctl --noheadings 2>/dev/null | grep . >/dev/null; then
         zramctl
     else
         echo "No hay dispositivos ZRAM activos."
@@ -861,7 +871,9 @@ title "RESUMEN"
 
 echo
 echo "Sistema:"
-echo "$DISTRO_DESCRIPTION"
+lsb_release -sd 2>/dev/null ||
+    awk -F= '/^PRETTY_NAME=/ {gsub(/"/, "", $2); print $2}' /etc/os-release 2>/dev/null ||
+    echo "Desconocido"
 
 echo
 echo "Kernel:"
@@ -915,7 +927,7 @@ echo
 echo "ZRAM:"
 
 if command_exists zramctl &&
-   zramctl --noheadings 2>/dev/null | grep -q .; then
+   zramctl --noheadings 2>/dev/null | grep . >/dev/null; then
     success "Activa"
 else
     echo "No activa/no disponible."

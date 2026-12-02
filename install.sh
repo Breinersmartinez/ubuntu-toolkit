@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.2.0"
 
 # ------------------------------------------------------------
 # Colores
@@ -220,7 +220,7 @@ fi
 # Banner
 # ------------------------------------------------------------
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo "             UBUNTU TOOLKIT"
@@ -353,19 +353,25 @@ separator
 
 info "Copiando archivos..."
 
-# Copiar scripts
-if [[ -d "$SCRIPTS_DIR" ]]; then
+# Copiar la CLI, los scripts y la configuración.
+# Se reemplazan solo las carpetas del propio toolkit.
+for component in bin scripts config; do
 
-    mkdir -p "$INSTALL_DIR/scripts"
+    if [[ -d "$PROJECT_ROOT/$component" ]]; then
 
-    cp -a "$SCRIPTS_DIR/." \
-        "$INSTALL_DIR/scripts/"
+        rm -rf -- "${INSTALL_DIR:?}/$component"
+        mkdir -p "$INSTALL_DIR/$component"
 
-else
+        cp -a "$PROJECT_ROOT/$component/." \
+            "$INSTALL_DIR/$component/"
 
-    warning "No existe el directorio scripts/."
+    else
 
-fi
+        warning "No existe el directorio $component/."
+
+    fi
+
+done
 
 # Copiar librerías
 if [[ -d "$LIB_DIR" ]]; then
@@ -413,6 +419,10 @@ if [[ -d "$INSTALL_DIR/scripts" ]]; then
 
 fi
 
+if [[ -f "$INSTALL_DIR/bin/ubuntu-toolkit" ]]; then
+    chmod 755 "$INSTALL_DIR/bin/ubuntu-toolkit"
+fi
+
 success "Permisos configurados."
 
 # ------------------------------------------------------------
@@ -425,140 +435,12 @@ separator
 
 TOOLKIT_BIN="$BIN_DIR/ubuntu-toolkit"
 
-cat > "$TOOLKIT_BIN" <<'EOF'
+# El lanzador delega en la CLI completa instalada. La ruta se fija
+# al instalar para que también funcione con sudo.
+cat > "$TOOLKIT_BIN" <<EOF
 #!/usr/bin/env bash
-
-set -Eeuo pipefail
-
-TOOLKIT_DIR="$HOME/.local/share/ubuntu-toolkit"
-SCRIPTS_DIR="$TOOLKIT_DIR/scripts"
-
-show_help() {
-
-    cat <<HELP
-
-Ubuntu Toolkit
-
-Uso:
-
-    ubuntu-toolkit <comando>
-
-Comandos:
-
-    maintenance
-        Mantenimiento seguro de Ubuntu.
-
-    system-info
-        Información del sistema.
-
-    disk-check
-        Revisar almacenamiento.
-
-    docker-cleanup
-        Limpiar Docker.
-
-    network-check
-        Diagnóstico de red.
-
-    backup-config
-        Respaldar configuraciones.
-
-    git-workflow
-        Herramientas para Git.
-
-    new-project
-        Crear un nuevo proyecto.
-
-Opciones:
-
-    --help
-        Mostrar esta ayuda.
-
-HELP
-
-}
-
-run_script() {
-
-    local script="$1"
-    shift
-
-    local script_path="$SCRIPTS_DIR/$script"
-
-    if [[ ! -f "$script_path" ]]; then
-
-        echo
-        echo "[ERROR] Script no encontrado:"
-        echo "$script_path"
-        echo
-
-        exit 1
-
-    fi
-
-    exec "$script_path" "$@"
-
-}
-
-case "${1:-}" in
-
-    maintenance)
-        shift
-        run_script "maintenance.sh" "$@"
-        ;;
-
-    system-info)
-        shift
-        run_script "system-info.sh" "$@"
-        ;;
-
-    disk-check)
-        shift
-        run_script "disk-check.sh" "$@"
-        ;;
-
-    docker-cleanup)
-        shift
-        run_script "docker-cleanup.sh" "$@"
-        ;;
-
-    network-check)
-        shift
-        run_script "network-check.sh" "$@"
-        ;;
-
-    backup-config)
-        shift
-        run_script "backup-config.sh" "$@"
-        ;;
-
-    git-workflow)
-        shift
-        run_script "git-workflow.sh" "$@"
-        ;;
-
-    new-project)
-        shift
-        run_script "new-project.sh" "$@"
-        ;;
-
-    --help|-h)
-        show_help
-        ;;
-
-    "")
-        show_help
-        ;;
-
-    *)
-        echo
-        echo "[ERROR] Comando desconocido: $1"
-        echo
-        show_help
-        exit 1
-        ;;
-
-esac
+# Ubuntu Toolkit - lanzador generado por install.sh
+exec bash "$INSTALL_DIR/bin/ubuntu-toolkit" "\$@"
 EOF
 
 chmod 755 "$TOOLKIT_BIN"
@@ -749,6 +631,17 @@ echo
 echo "    ubuntu-toolkit"
 
 echo
+echo "Optimizar el equipo (backup + rendimiento + espacio):"
+echo
+echo "    ubuntu-toolkit            y elige System > Asistente completo"
+echo
+echo "Ver el plan sin cambios:"
+echo
+echo "    ubuntu-toolkit optimize --dry-run"
+echo
+echo "Con sudo, usa la ruta completa: sudo no busca en ~/.local/bin."
+echo "Normalmente no hace falta: los comandos piden sudo cuando lo necesitan."
+echo
 echo "Mantenimiento:"
 echo
 echo "    ubuntu-toolkit maintenance"
@@ -770,11 +663,10 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     warning "Es posible que necesites abrir una nueva terminal."
 
     echo
-    echo "O ejecutar:"
+    echo "O recargar la configuración de tu shell:"
     echo
-    echo "    source ~/.bashrc"
-
-    echo "si utilizas Bash."
+    echo "    source ~/.zshrc     (zsh)"
+    echo "    source ~/.bashrc    (bash)"
 
 fi
 

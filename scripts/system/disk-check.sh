@@ -228,11 +228,21 @@ if [[ "$SAVE_REPORT" == true && -z "$OUTPUT_FILE" ]]; then
 
 fi
 
+if [[ "$SAVE_REPORT" == true ]]; then
+
+    mkdir -p "$(dirname "$OUTPUT_FILE")"
+    : > "$OUTPUT_FILE"
+
+    # Pantalla con colores; el archivo se guarda como texto plano.
+    exec > >(tee >(sed -u -E 's/\x1B\[[0-9;]*[A-Za-z]//g' >> "$OUTPUT_FILE")) 2>&1
+
+fi
+
 
 # Encabezado
 
 
-clear
+clear 2>/dev/null || true
 
 separator
 echo -e "${MAGENTA}           UBUNTU TOOLKIT${RESET}"
